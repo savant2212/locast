@@ -1,0 +1,21 @@
+# Local research data and downloaded MusicBrainz dumps
+.data/
+
+# Rust / build artifacts
+/target/
+
+# Node dependencies and generated web bundles (npm run build regenerates
+# them from ts/ and scripts/vendor.mjs)
+/node_modules/
+/static/app.js
+/static/enroll.js
+/static/htmx.min.js
+
+# Runtime state from default-config runs at the repo root: local database,
+# pre-migration snapshots, import spool, transcode cache
+/locast.db
+/locast.db-shm
+/locast.db-wal
+/backups/
+/imports-spool/
+/cache/

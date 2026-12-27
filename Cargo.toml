@@ -1,0 +1,65 @@
+[package]
+name = "locast"
+version = "0.1.0"
+edition = "2021"
+description = "Self-hosted personal music radio: local library -> per-user preference-driven queue -> PWA streaming"
+
+[dependencies]
+anyhow = "1"
+argon2 = "0.6"
+data-encoding = "2"
+hmac = "0.13"
+qrcode = "0.15"
+# RNG: rand 0.10 (rand_core 0.10 underneath; no direct rand_core use left).
+# OsRng no longer exists in that generation — OS entropy comes from
+# getrandom directly (session ids, credential ids, TOTP secrets) and from
+# password_hash::generate_salt() for password salts.
+getrandom = "0.4"
+# Sequencer RNG: seeded ChaCha (StdRng) for deterministic, injected
+# randomness (design.md Decision 6).
+rand = "0.10"
+rpassword = "8"
+sha1 = "0.11"
+askama = "0.16"
+# askama_axum removed: the askama integration crates were removed in askama
+# 0.13 (deprecated upstream, no replacement crate). Templates render via
+# askama::Template::render() + axum::response::Html in the handlers.
+axum = { version = "0.8", features = ["multipart"] }
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+percent-encoding = "2"
+notify = "9"
+sha2 = "0.11"
+toml = "1"
+unicode-normalization = "0.1"
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "migrate", "chrono", "uuid"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "process", "time", "sync"] }
+tower = "0.5"
+tower-http = { version = "0.7", features = ["fs", "set-header"] }
+# Filename-side metadata derivation (change: metadata-completion). Pinned to
+# the exact validated version — young crate, single maintainer; all usage is
+# isolated behind src/pathmeta.rs so a swap stays a one-file change
+# (design.md Decision 1).
+trackparse = "=0.8.3"
+# Streaming: chunked file body (ReaderStream) + stream composition (task 5.2).
+futures-util = "0.3"
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+url = "2"
+# danger-credential-internals: the Credential <-> Passkey conversions needed
+# to store/load credentials in SQLite (design.md Decision 1: webauthn-rs).
+webauthn-rs = { version = "0.6.3", features = ["danger-credential-internals"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+zip = { version = "9", default-features = false, features = ["deflate", "bzip2", "deflate64"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+# Test fixture key material for WebAuthn ceremony tests.
+p256 = { version = "0.14", features = ["ecdsa"] }
+ecdsa = "0.17"
+elliptic-curve = "0.14"
+serde_cbor_2 = "0.13"

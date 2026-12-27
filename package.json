@@ -1,0 +1,14 @@
+{
+  "name": "locast-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild ts/main.ts --bundle --format=esm --target=es2022 --outfile=static/app.js && esbuild ts/enroll.ts --bundle --format=esm --target=es2022 --outfile=static/enroll.js && node scripts/vendor.mjs",
+    "test": "node scripts/test-quality.mjs && node scripts/test-cache.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "fake-indexeddb": "^6.2.9",
+    "htmx.org": "^2.0.11"
+  }
+}
