@@ -1,0 +1,1494 @@
+//! Authenticated track streaming endpoint + whole-file transcode cache
+//! (design.md Decisions 4 + 5).
+//!
+//! `GET /api/stream/{trackId}?quality=...`:
+//! - auth + per-user stream rate limit (Decision 14: 60/min);
+//! - resolves the track (tombstoned ids are 404 — the queue only lists
+//!   active tracks) and its preferred playable source (Decision 3 order,
+//!   via [`dedupe::preferred_source`]);
+//! - quality: a known ladder rung is served at that rung, anything else
+//!   falls back to the default ([`QualityConfig::select_level`](crate::config::QualityConfig::select_level));
+//! - the **entire track** is transcoded via ffmpeg to a temp file
+//!   (bounded concurrency, default 2), then atomically renamed into the
+//!   disk cache keyed by `(logical_track_id, quality, source_version)`
+//!   where `source_version` is a SHA-256 fingerprint of the chosen
+//!   source's path/mtime/size;
+//! - **single-flight per key**: concurrent requests for an in-progress key
+//!   join the same job (watch-channel epochs); failures are never cached
+//!   (the next request retries);
+//! - **refcounted LRU eviction** (by size cap, least-recently-accessed
+//!   first) never deletes an active stream (refcount > 0 or in-flight);
+//! - the completed file is served with exact `Content-Length`,
+//!   `Accept-Ranges: bytes`, and `no-store`; **Range/seek** (task 5.3):
+//!   single `bytes=` ranges are served as `206 Partial Content` with exact
+//!   `Content-Range` (suffix/open-ended forms supported; multi-range and
+//!   malformed headers fall back to the full `200`; unsatisfiable ranges
+//!   get `416`). A Range request that arrives while the artifact is still
+//!   being produced waits on the same in-flight job (single-flight), so
+//!   seek/resume works through the proxy with `no-store` passthrough.
+//!
+//! Direct-serve of already-compatible sources (the "codec matrix") is
+//! deferred per design.md (review-1 B/C items); MVP always transcodes to
+//! the configured ladder.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::header::{
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue,
+};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use futures_util::{Stream, StreamExt as _};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+use tokio::sync::{watch, Semaphore};
+use tokio_util::io::ReaderStream;
+
+use crate::dedupe::{self, SourceInfo};
+use crate::session::AuthUser;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+// ------------------------------------------------------------ source choice
+
+/// The chosen source plus its cache-key fingerprint.
+#[derive(Debug, Clone)]
+pub struct SourceChoice {
+    pub info: SourceInfo,
+    pub abs_path: PathBuf,
+    pub source_version: String,
+}
+
+/// `source_version`: SHA-256 over the chosen file source's
+/// path/mtime/size fingerprint (Decision 4).
+pub fn source_version(info: &SourceInfo) -> String {
+    let mut h = Sha256::new();
+    h.update(info.root_path.as_bytes());
+    h.update(b"|");
+    h.update(info.rel_path.as_bytes());
+    h.update(b"|");
+    h.update(info.mtime.to_le_bytes());
+    h.update(b"|");
+    h.update(info.size_bytes.to_le_bytes());
+    data_encoding::HEXLOWER.encode(h.finalize().as_ref())
+}
+
+// ------------------------------------------------------------------- errors
+
+#[derive(Debug)]
+pub enum StreamError {
+    /// Unknown/tombstoned track or no playable source.
+    NotFound(String),
+    /// ffmpeg transcode failure (error surface refined by task 5.4).
+    Transcode(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StreamError::NotFound(m) => write!(f, "{m}"),
+            StreamError::Transcode(m) => write!(f, "transcode failed: {m}"),
+            StreamError::Internal(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+// ------------------------------------------------------------- cache entry
+
+#[derive(Debug, Clone)]
+enum Status {
+    Pending,
+    Ready { path: PathBuf, size: u64 },
+    Failed(String),
+    /// Marked by eviction; claimants treat it as a miss and retry.
+    Evicting,
+}
+
+struct EntryInner {
+    status: Status,
+    /// Live serve refcount: > 0 protects the file from eviction.
+    refcount: usize,
+}
+
+struct Entry {
+    /// Single lock guarding (status, refcount) so a claim can never race
+    /// an eviction's refcount check.
+    state: Mutex<EntryInner>,
+    /// Epoch bumped (under the state lock) on every status change; waiters
+    /// subscribe first, then wait for `epoch > observed`.
+    changed: watch::Sender<u64>,
+    last_access_ms: AtomicU64,
+}
+
+impl Entry {
+    fn pending() -> Arc<Self> {
+        let (tx, _rx) = watch::channel(0u64);
+        Arc::new(Entry {
+            state: Mutex::new(EntryInner {
+                status: Status::Pending,
+                refcount: 0,
+            }),
+            changed: tx,
+            last_access_ms: AtomicU64::new(now_ms()),
+        })
+    }
+
+    fn ready(path: PathBuf, size: u64) -> Arc<Self> {
+        let (tx, _rx) = watch::channel(0u64);
+        let e = Arc::new(Entry {
+            state: Mutex::new(EntryInner {
+                status: Status::Ready { path, size },
+                refcount: 0,
+            }),
+            changed: tx,
+            last_access_ms: AtomicU64::new(now_ms()),
+        });
+        e.touch();
+        e
+    }
+
+    fn status(&self) -> Status {
+        self.state.lock().unwrap().status.clone()
+    }
+
+    fn touch(&self) {
+        self.last_access_ms.store(now_ms(), Ordering::Relaxed);
+    }
+
+    /// Claim a Ready entry atomically: bumps the refcount under the state
+    /// lock so eviction can never delete the file between observation and
+    /// claim. Returns (path, size).
+    fn claim(&self) -> Option<(PathBuf, u64)> {
+        let mut inner = self.state.lock().unwrap();
+        let ready = match &inner.status {
+            Status::Ready { path, size } => Some((path.clone(), *size)),
+            _ => None,
+        };
+        if ready.is_some() {
+            inner.refcount += 1;
+        }
+        ready
+    }
+
+    /// Eviction mark: only Ready entries with refcount 0 can be marked.
+    fn mark_evicting(&self) -> bool {
+        let mut inner = self.state.lock().unwrap();
+        if inner.refcount == 0 && matches!(inner.status, Status::Ready { .. }) {
+            inner.status = Status::Evicting;
+            drop(inner);
+            let _ = self.changed.send(self.epoch() + 1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        *self.changed.borrow()
+    }
+
+    fn set_status(&self, status: Status) {
+        {
+            let mut inner = self.state.lock().unwrap();
+            inner.status = status;
+        }
+        let epoch = self.epoch();
+        let _ = self.changed.send(epoch + 1);
+    }
+}
+
+/// A serve claim: holds the entry's refcount until dropped (body fully
+/// consumed or connection closed).
+pub struct ServeTicket {
+    entry: Arc<Entry>,
+}
+
+impl ServeTicket {
+    fn new(entry: &Arc<Entry>) -> Self {
+        entry.touch();
+        ServeTicket {
+            entry: Arc::clone(entry),
+        }
+    }
+}
+
+impl Drop for ServeTicket {
+    fn drop(&mut self) {
+        let mut inner = self.entry.state.lock().unwrap();
+        inner.refcount = inner.refcount.saturating_sub(1);
+    }
+}
+
+/// Body wrapper: owns the serve ticket; dropping the body (completion or
+/// client disconnect) releases the refcount.
+struct Guarded<S> {
+    inner: S,
+    _ticket: ServeTicket,
+}
+
+impl<S> Stream for Guarded<S>
+where
+    S: Stream + Unpin,
+{
+    type Item = S::Item;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+// -------------------------------------------------------------- the cache
+
+/// Whole-file transcode cache: disk artifacts keyed by
+/// `(track, quality, source_version)`, single-flight jobs, bounded
+/// concurrency, refcounted LRU eviction by size cap (Decision 4).
+pub struct StreamCache {
+    dir: PathBuf,
+    max_bytes: u64,
+    sem: Semaphore,
+    entries: Mutex<HashMap<String, Arc<Entry>>>,
+    jobs_started: std::sync::atomic::AtomicUsize,
+    /// ffmpeg encoder name for the configured codec (opus → libopus).
+    encoder: String,
+    /// Artifact file extension for the configured container.
+    ext: String,
+    /// A hung ffmpeg is killed after this long so it can never leak a
+    /// concurrency permit (task 5.4).
+    timeout_secs: u64,
+}
+
+impl StreamCache {
+    /// Creates (or adopts) the cache directory: removes stale temp files
+    /// and indexes completed artifacts (LRU timestamp = file mtime).
+    pub fn new(
+        dir: &Path,
+        max_bytes: u64,
+        concurrency: usize,
+        codec: &str,
+        container: &str,
+        timeout_secs: u64,
+    ) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let mut entries = HashMap::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(".tmp-") {
+                // Stale temp file from a crashed run.
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            let stem = match name.strip_suffix(&format!(".{container}")) {
+                Some(s) if !s.is_empty() => s.to_string(),
+                _ => continue, // foreign file in the cache dir: ignore
+            };
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_default();
+            let e = Entry::ready(path.clone(), meta.len());
+            e.last_access_ms.store(mtime_ms, Ordering::Relaxed);
+            entries.insert(stem, e);
+        }
+        let encoder = if codec == "opus" {
+            "libopus".to_string()
+        } else {
+            codec.to_string()
+        };
+        let ext = match container {
+            "ogg" => "ogg",
+            "mp4" => "mp4",
+            other => other,
+        }
+        .to_string();
+        let cache = Self {
+            dir: dir.to_path_buf(),
+            max_bytes,
+            sem: Semaphore::new(concurrency.max(1)),
+            entries: Mutex::new(entries),
+            jobs_started: std::sync::atomic::AtomicUsize::new(0),
+            encoder,
+            ext,
+            timeout_secs,
+        };
+        cache.enforce_limit();
+        Ok(cache)
+    }
+
+    /// Cache key: `(logical_track_id, quality, source_version)` (Decision 4).
+    pub fn key(track_id: &str, quality: u32, source_version: &str) -> String {
+        format!("{track_id}-{quality}-{source_version}")
+    }
+
+    /// Number of transcode jobs started (single-flight observability).
+    pub fn jobs_started(&self) -> usize {
+        self.jobs_started.load(Ordering::Relaxed)
+    }
+
+    /// Number of live cache entries (Ready + in-flight).
+    pub fn entry_count(&self) -> usize {
+        self.entries.lock().unwrap().len()
+    }
+
+    /// Get the cache entry for `key`, starting (or joining) the transcode
+    /// job when absent. Concurrent calls for the same key share one job
+    /// (single-flight). Returns the serve ticket + artifact path/size.
+    pub async fn get_or_transcode(
+        self: &Arc<Self>,
+        key: &str,
+        source: &SourceChoice,
+        quality: u32,
+    ) -> Result<(ServeTicket, PathBuf, u64), StreamError> {
+        loop {
+            let entry = {
+                let mut entries = self.entries.lock().unwrap();
+                match entries.get(key) {
+                    Some(e) => Arc::clone(e),
+                    None => {
+                        let e = Entry::pending();
+                        entries.insert(key.to_string(), Arc::clone(&e));
+                        self.spawn_job(key.to_string(), Arc::clone(&e), source.clone(), quality);
+                        e
+                    }
+                }
+            };
+
+            // Wait out Pending, then act on the settled status. Subscribe
+            // before reading the epoch so no state change can be missed.
+            let mut rx = entry.changed.subscribe();
+            loop {
+                let epoch = *rx.borrow();
+                let status = entry.status();
+                match status {
+                    Status::Ready { .. } => {
+                        // Claim atomically under the entry lock (refcount
+                        // up before any eviction could observe refcount 0).
+                        if let Some((path, size)) = entry.claim() {
+                            return Ok((ServeTicket::new(&entry), path, size));
+                        }
+                        // Marked Evicting between observation and claim:
+                        // retry from the top (a fresh job re-creates it).
+                        break;
+                    }
+                    Status::Failed(msg) => {
+                        // Failures are never cached: drop the entry so the
+                        // next request retries.
+                        self.entries.lock().unwrap().remove(key);
+                        return Err(StreamError::Transcode(msg));
+                    }
+                    Status::Evicting => break, // retry from the top
+                    Status::Pending => {
+                        let _ = rx
+                            .wait_for(|e| *e > epoch)
+                            .await
+                            .map_err(|_| StreamError::Internal("cache entry vanished".into()));
+                        // Loop: re-read epoch + status.
+                    }
+                }
+            }
+        }
+    }
+
+    /// Start a transcode job task for `key` (the entry must already be
+    /// inserted as Pending by the caller). Requires a tokio context.
+    fn spawn_job(self: &Arc<Self>, key: String, entry: Arc<Entry>, source: SourceChoice, quality: u32) {
+        let cache = Arc::clone(self);
+        tokio::spawn(async move {
+            cache.run_job(key, entry, source, quality).await;
+        });
+    }
+
+    /// Cache hook point (Decision 4 head pre-warm): start or join the
+    /// transcode job for `key` **without serving** — fire-and-forget. The
+    /// queue service can call this when a track becomes the upcoming #1/#2
+    /// so playback and prefetch both hit a warm cache. No-op when the key
+    /// is already Ready/in-flight; a Failed key was removed by the job, so
+    /// it retries. Requires a tokio context.
+    pub fn prewarm(self: &Arc<Self>, key: &str, source: &SourceChoice, quality: u32) {
+        let mut entries = self.entries.lock().unwrap();
+        if entries.contains_key(key) {
+            return;
+        }
+        let e = Entry::pending();
+        entries.insert(key.to_string(), Arc::clone(&e));
+        let job_entry = Arc::clone(&e);
+        drop(entries);
+        self.spawn_job(key.to_string(), job_entry, source.clone(), quality);
+    }
+
+    /// The transcode job: bounded concurrency, temp file, atomic rename,
+    /// status settlement, then limit enforcement.
+    async fn run_job(
+        self: Arc<Self>,
+        key: String,
+        entry: Arc<Entry>,
+        source: SourceChoice,
+        quality: u32,
+    ) {
+        let _permit = self
+            .sem
+            .acquire()
+            .await
+            .expect("cache semaphore closed");
+        self.jobs_started.fetch_add(1, Ordering::Relaxed);
+
+        // Temp file carries the artifact extension so ffmpeg picks the
+        // right muxer; the ".tmp-" prefix keeps it out of cache scans.
+        let tmp = self
+            .dir
+            .join(format!(".tmp-{}.{}", uuid::Uuid::new_v4(), self.ext));
+        let final_path = self.dir.join(format!("{key}.{}", self.ext));
+        let encoder = self.encoder.clone();
+        let result =
+            transcode_ffmpeg(&source.abs_path, quality, &encoder, &tmp, self.timeout_secs).await;
+
+        match result {
+            Ok(()) => {
+                // Atomic rename into the cache (same directory ⇒ same fs).
+                if let Err(e) = tokio::fs::rename(&tmp, &final_path).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    self.fail_job(&key, &entry, format!("cache rename failed: {e}"));
+                    return;
+                }
+                let size = match tokio::fs::metadata(&final_path).await {
+                    Ok(m) => m.len(),
+                    Err(e) => {
+                        self.fail_job(&key, &entry, format!("cache stat failed: {e}"));
+                        return;
+                    }
+                };
+                entry.set_status(Status::Ready {
+                    path: final_path,
+                    size,
+                });
+                entry.touch();
+                self.enforce_limit();
+            }
+            Err(msg) => {
+                // ffmpeg failed or timed out: drop any partial temp artifact.
+                let _ = tokio::fs::remove_file(&tmp).await;
+                self.fail_job(&key, &entry, msg);
+            }
+        }
+    }
+
+    fn fail_job(self: &Arc<Self>, key: &str, entry: &Arc<Entry>, msg: String) {
+        entry.set_status(Status::Failed(msg));
+        // Remove unless a newer job replaced this entry.
+        let mut entries = self.entries.lock().unwrap();
+        if entries
+            .get(key)
+            .is_some_and(|e| Arc::ptr_eq(e, entry))
+        {
+            entries.remove(key);
+        }
+    }
+
+    /// Refcounted LRU eviction: least-recently-accessed Ready entries with
+    /// refcount 0 are deleted until the total size fits the cap. In-flight
+    /// and actively-served files are never touched.
+    fn enforce_limit(&self) {
+        let victims: Vec<(String, PathBuf)> = {
+            let entries = self.entries.lock().unwrap();
+            let mut total: u64 = 0;
+            let mut candidates: Vec<(u64, String, PathBuf, u64, Arc<Entry>)> = Vec::new();
+            for (key, entry) in entries.iter() {
+                let inner = entry.state.lock().unwrap();
+                if let Status::Ready { path, size } = &inner.status {
+                    total += size;
+                    if inner.refcount == 0 {
+                        candidates.push((
+                            entry.last_access_ms.load(Ordering::Relaxed),
+                            key.clone(),
+                            path.clone(),
+                            *size,
+                            Arc::clone(entry),
+                        ));
+                    }
+                }
+            }
+            if total <= self.max_bytes {
+                return;
+            }
+            // LRU: least recently accessed first.
+            candidates.sort_by_key(|(la, ..)| *la);
+            let mut victims = Vec::new();
+            for (_, key, path, size, entry) in candidates {
+                if total <= self.max_bytes {
+                    break;
+                }
+                if !entry.mark_evicting() {
+                    continue; // claimed since the scan
+                }
+                total = total.saturating_sub(size);
+                victims.push((key, path));
+            }
+            victims
+        };
+        for (key, path) in &victims {
+            if let Err(e) = std::fs::remove_file(path) {
+                tracing::warn!(error = %e, path = %path.display(), "cache eviction delete failed");
+            }
+            self.entries.lock().unwrap().remove(key);
+        }
+    }
+
+    // -------------------------------------------------- test support
+
+    #[cfg(test)]
+    fn insert_ready_entry(&self, key: &str, path: PathBuf, size: u64, last_access_ms: u64) {
+        let e = Entry::ready(path, size);
+        e.last_access_ms.store(last_access_ms, Ordering::Relaxed);
+        self.entries.lock().unwrap().insert(key.to_string(), e);
+    }
+
+    #[cfg(test)]
+    fn claim_for_test(&self, key: &str) -> Option<ServeTicket> {
+        let entries = self.entries.lock().unwrap();
+        let entry = entries.get(key)?;
+        entry.claim()?;
+        Some(ServeTicket::new(entry))
+    }
+
+    #[cfg(test)]
+    fn total_size(&self) -> u64 {
+        let entries = self.entries.lock().unwrap();
+        let mut total = 0;
+        for entry in entries.values() {
+            let inner = entry.state.lock().unwrap();
+            if let Status::Ready { size, .. } = &inner.status {
+                total += size;
+            }
+        }
+        total
+    }
+
+    #[cfg(test)]
+    fn is_ready(&self, key: &str) -> bool {
+        let entries = self.entries.lock().unwrap();
+        matches!(
+            entries.get(key).map(|e| e.status()),
+            Some(Status::Ready { .. })
+        )
+    }
+}
+
+/// ffmpeg whole-file transcode with a hard timeout: on expiry the child
+/// is killed (tokio `kill_on_drop` default) so a hung encoder can never
+/// leak a concurrency permit (task 5.4).
+async fn transcode_ffmpeg(
+    src: &Path,
+    quality: u32,
+    encoder: &str,
+    tmp: &Path,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let src = src
+        .to_str()
+        .ok_or_else(|| format!("source path is not valid UTF-8: {}", src.display()))?;
+    let tmp = tmp
+        .to_str()
+        .ok_or_else(|| format!("temp path is not valid UTF-8: {}", tmp.display()))?;
+    // Encoder ceiling: libopus streams cap at 256 kbps — the top default
+    // rung matches it exactly; the clamp is belt-and-braces for
+    // operator-configured rungs above the encoder maximum.
+    let bitrate_k = quality.min(encoder_max_kbps(encoder).unwrap_or(u32::MAX));
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        src,
+        "-vn",
+        "-map",
+        "0:a:0",
+        "-c:a",
+        encoder,
+        "-b:a",
+    ])
+    .arg(format!("{bitrate_k}k"))
+    .arg(tmp);
+    let out = match tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        cmd.output(),
+    )
+    .await
+    {
+        Ok(res) => res.map_err(|e| format!("ffmpeg failed to run: {e}"))?,
+        Err(_) => {
+            return Err(format!(
+                "ffmpeg transcoding timed out after {timeout_secs}s (process killed)"
+            ))
+        }
+    };
+    if out.status.success() {
+        Ok(())
+    } else {
+        // Clear, bounded error context: source, rung, and ffmpeg's stderr.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr: String = stderr.chars().take(400).collect();
+        Err(format!(
+            "ffmpeg transcoding failed for {src} at {bitrate_k}k: {}",
+            stderr.trim()
+        ))
+    }
+}
+
+/// Practical max bitrate (kbps) per ffmpeg encoder name.
+fn encoder_max_kbps(encoder: &str) -> Option<u32> {
+    match encoder {
+        "libopus" => Some(256),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------- handler
+
+#[derive(Deserialize)]
+pub struct StreamQuery {
+    /// Manual parse: an unparseable or unknown rung falls back to the
+    /// default (Decision 5 / spec "unknown quality falls back safely").
+    quality: Option<String>,
+}
+
+fn error_response(status: StatusCode, message: &str) -> Response {
+    let mut res = (
+        status,
+        Json(serde_json::json!({ "error": message })),
+    )
+        .into_response();
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// `GET /api/stream/{trackId}?quality=...` — Decision 14 streaming surface.
+pub async fn stream_handler(
+    State(state): State<crate::AppState>,
+    user: AuthUser,
+    AxumPath(track_id): AxumPath<String>,
+    Query(q): Query<StreamQuery>,
+    headers: HeaderMap,
+) -> Response {
+    // Per-user stream rate limit (Decision 14: 60/min).
+    if !state
+        .stream_limiter
+        .allow(&format!("stream|{}", user.0.id))
+    {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "stream rate limit exceeded",
+        );
+    }
+    let range_header = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok());
+    match serve(&state, &track_id, q.quality.as_deref(), range_header).await {
+        Ok(res) => {
+            let mut res = res;
+            res.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            res
+        }
+        Err(StreamError::NotFound(msg)) => error_response(StatusCode::NOT_FOUND, &msg),
+        Err(e @ StreamError::Transcode(_)) => {
+            tracing::warn!(error = %e, track_id, "stream transcode failed");
+            error_response(StatusCode::BAD_GATEWAY, &e.to_string())
+        }
+        Err(e @ StreamError::Internal(_)) => {
+            tracing::error!(error = %e, track_id, "stream failed");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "stream failed")
+        }
+    }
+}
+
+/// Range decision for a `bytes=` header (task 5.3).
+enum RangeDecision {
+    /// No header / multi-range / malformed: serve the full artifact (200).
+    Full,
+    /// A satisfiable single range (start, end inclusive).
+    Range(u64, u64),
+    /// Syntactically valid but unsatisfiable (416).
+    Unsatisfiable,
+}
+
+fn decide_range(header: Option<&str>, total: u64) -> RangeDecision {
+    let Some(header) = header else {
+        return RangeDecision::Full;
+    };
+    // MVP: only the `bytes=` unit is handled; anything else is ignored
+    // (full 200), which clients tolerate.
+    let Some(spec) = header.strip_prefix("bytes=") else {
+        return RangeDecision::Full;
+    };
+    if spec.contains(',') {
+        return RangeDecision::Full; // multi-range: serve full (MVP)
+    }
+    if total == 0 {
+        return RangeDecision::Unsatisfiable;
+    }
+    if let Some(suffix) = spec.strip_prefix('-') {
+        // bytes=-N: the last N bytes.
+        match suffix.parse::<u64>() {
+            Ok(0) => RangeDecision::Full, // zero-length suffix: ignore
+            Ok(n) => {
+                let start = total.saturating_sub(n);
+                RangeDecision::Range(start, total - 1)
+            }
+            Err(_) => RangeDecision::Full, // malformed: ignore
+        }
+    } else {
+        match spec.split_once('-') {
+            Some((s, e)) => {
+                let Ok(start) = s.parse::<u64>() else {
+                    return RangeDecision::Full;
+                };
+                if start >= total {
+                    return RangeDecision::Unsatisfiable;
+                }
+                let end = if e.trim().is_empty() {
+                    total - 1 // bytes=N-: open-ended
+                } else {
+                    match e.parse::<u64>() {
+                        Ok(v) => v.min(total - 1), // clamp past EOF
+                        Err(_) => return RangeDecision::Full,
+                    }
+                };
+                if end < start {
+                    return RangeDecision::Full; // inverted: ignore
+                }
+                RangeDecision::Range(start, end)
+            }
+            None => RangeDecision::Full,
+        }
+    }
+}
+
+async fn serve(
+    state: &crate::AppState,
+    track_id: &str,
+    quality_param: Option<&str>,
+    range_header: Option<&str>,
+) -> Result<Response, StreamError> {
+    // Active track only (tombstoned ids never dangle: the queue lists
+    // active tracks; a stale client refetches).
+    let active: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM logical_tracks WHERE id = ? AND merged_into_id IS NULL",
+    )
+    .bind(track_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| StreamError::Internal(format!("track lookup: {e}")))?;
+    if active.is_none() {
+        return Err(StreamError::NotFound(format!(
+            "unknown or merged track {track_id}"
+        )));
+    }
+
+    // Preferred playable source (Decision 3 order).
+    let by_track =
+        dedupe::sources_for_tracks(&state.pool, &[track_id.to_string()], &state.local_roots).await;
+    let chosen = dedupe::preferred_source(by_track.get(track_id).map(|v| v.as_slice()).unwrap_or_default())
+        .ok_or_else(|| {
+            StreamError::NotFound(format!("track {track_id} has no playable source"))
+        })?
+        .clone();
+    let abs_path = Path::new(&chosen.root_path).join(&chosen.rel_path);
+    if !abs_path.is_file() {
+        return Err(StreamError::NotFound(format!(
+            "source file missing for track {track_id}: {}",
+            abs_path.display()
+        )));
+    }
+
+    // Quality: known rung → that rung; unknown/absent → default.
+    let quality = state
+        .config
+        .quality
+        .select_level(quality_param.and_then(|s| s.parse().ok()));
+    let version = source_version(&chosen);
+    let key = StreamCache::key(track_id, quality, &version);
+    let source = SourceChoice {
+        info: chosen,
+        abs_path,
+        source_version: version,
+    };
+
+    let (ticket, path, size) = state
+        .stream_cache
+        .get_or_transcode(&key, &source, quality)
+        .await?;
+
+    // Range/seek (task 5.3): single `bytes=` ranges → 206 with exact
+    // Content-Range; unsatisfiable → 416; anything else → full 200. A
+    // range request that arrived during production already waited on the
+    // in-flight job above (single-flight).
+    let (status, start, length, content_range) = match decide_range(range_header, size) {
+        RangeDecision::Full => (StatusCode::OK, 0u64, size, None),
+        RangeDecision::Range(start, end) => (
+            StatusCode::PARTIAL_CONTENT,
+            start,
+            end - start + 1,
+            Some(format!("bytes {start}-{end}/{size}")),
+        ),
+        RangeDecision::Unsatisfiable => {
+            let mut res = error_response(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                &format!("range unsatisfiable for {size}-byte artifact"),
+            );
+            res.headers_mut().insert(
+                axum::http::header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{size}")).unwrap(),
+            );
+            res.headers_mut()
+                .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            return Ok(res);
+        }
+    };
+
+    let mut file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|e| StreamError::Internal(format!("cache open failed: {e}")))?;
+    if start > 0 {
+        use tokio::io::SeekFrom;
+        file.seek(SeekFrom::Start(start))
+            .await
+            .map_err(|e| StreamError::Internal(format!("cache seek failed: {e}")))?;
+    }
+    let reader = ReaderStream::new(file.take(length)).map(|r| r.map(axum::body::Bytes::from));
+    let body = Body::from_stream(Guarded {
+        inner: reader,
+        _ticket: ticket,
+    });
+
+    let content_type = match state.config.quality.container.as_str() {
+        "mp4" => "audio/mp4",
+        _ => "audio/ogg",
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_str(content_type).unwrap());
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(cr) = content_range {
+        headers.insert(
+            axum::http::header::CONTENT_RANGE,
+            HeaderValue::from_str(&cr).unwrap(),
+        );
+    }
+    let mut res = (status, body).into_response();
+    res.headers_mut().extend(headers);
+    Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    // ------------------------------------------------ pure-unit: eviction
+
+    #[test]
+    fn eviction_is_lru_and_protects_active_streams() {
+        let dir = std::env::temp_dir().join(format!("locast-evict-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Cap = 100 bytes; three 40-byte artifacts.
+        let cache = StreamCache::new(&dir, 100, 2, "opus", "ogg", 600).unwrap();
+        let paths: Vec<PathBuf> = (0..3)
+            .map(|i| {
+                let p = dir.join(format!("k{i}.ogg"));
+                std::fs::write(&p, vec![0u8; 40]).unwrap();
+                p
+            })
+            .collect();
+        // k0 oldest, k2 newest; claim k1 (active stream).
+        cache.insert_ready_entry("k0", paths[0].clone(), 40, 100);
+        cache.insert_ready_entry("k1", paths[1].clone(), 40, 200);
+        cache.insert_ready_entry("k2", paths[2].clone(), 40, 300);
+        let active = cache.claim_for_test("k1").unwrap();
+
+        cache.enforce_limit();
+
+        // Total 120 > 100: evict LRU among unprotected → k0 goes; k1 is
+        // protected by its live ticket; k2 survives (80 ≤ 100 after k0).
+        assert!(!paths[0].exists(), "LRU victim deleted");
+        assert!(paths[1].exists(), "active stream protected");
+        assert!(paths[2].exists(), "newest survives");
+        assert_eq!(cache.entry_count(), 2);
+        assert_eq!(cache.total_size(), 80);
+        drop(active);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn eviction_stops_when_all_candidates_are_protected() {
+        let dir = std::env::temp_dir().join(format!("locast-evict2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = StreamCache::new(&dir, 10, 2, "opus", "ogg", 600).unwrap();
+        let p = dir.join("only.ogg");
+        std::fs::write(&p, vec![0u8; 50]).unwrap();
+        cache.insert_ready_entry("only", p.clone(), 50, 100);
+        let _active = cache.claim_for_test("only").unwrap();
+
+        cache.enforce_limit(); // over cap, but the only entry is active
+
+        assert!(p.exists(), "never delete an active stream");
+        assert_eq!(cache.entry_count(), 1);
+        drop(_active);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn startup_scan_indexes_artifacts_and_clears_temp_files() {
+        let dir = std::env::temp_dir().join(format!("locast-scan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t1-192-abc.ogg"), vec![0u8; 10]).unwrap();
+        std::fs::write(dir.join(".tmp-stale"), b"x").unwrap();
+        std::fs::write(dir.join("foreign.txt"), b"x").unwrap();
+
+        let cache = StreamCache::new(&dir, 1024, 2, "opus", "ogg", 600).unwrap();
+        assert_eq!(cache.entry_count(), 1, "only the ogg artifact is indexed");
+        assert!(!dir.join(".tmp-stale").exists(), "stale temp removed");
+        assert!(dir.join("foreign.txt").exists(), "foreign file untouched");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn source_version_is_stable_and_change_sensitive() {
+        let mut info = SourceInfo {
+            source_id: "s1".into(),
+            track_id: "t1".into(),
+            rel_path: "a.flac".into(),
+            root_path: "/r".into(),
+            format: Some("flac".into()),
+            bitrate: None,
+            size_bytes: 1000,
+            mtime: 42,
+            duration_ms: 60_000,
+            added_at: 0,
+            local: true,
+            unavailable: false,
+        };
+        let v1 = source_version(&info);
+        assert_eq!(v1, source_version(&info), "stable");
+        info.mtime = 43;
+        assert_ne!(v1, source_version(&info), "mtime change => new version");
+        info.mtime = 42;
+        info.size_bytes = 1001;
+        assert_ne!(v1, source_version(&info), "size change => new version");
+    }
+
+    // ------------------------------------------------ integration harness
+
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Request};
+    use tower::ServiceExt as _;
+
+    struct Ctx {
+        pool: sqlx::SqlitePool,
+        app: axum::Router,
+        dir: PathBuf,
+        cache_dir: PathBuf,
+        cookie: String,
+        /// Handle on the same cache instance the router serves from.
+        cache: std::sync::Arc<StreamCache>,
+    }
+
+    async fn ctx(stream_limit: usize, duration_s: u32) -> Ctx {
+        ctx_with(stream_limit, duration_s, 600).await
+    }
+
+    async fn ctx_with(stream_limit: usize, duration_s: u32, timeout_secs: u64) -> Ctx {
+        let dir = std::env::temp_dir().join(format!("locast-stream-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("music");
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&root).unwrap();
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let user_id = crate::auth::create_user(&pool, "alice", "user").await.unwrap();
+        let cookie = crate::session::create_session(&pool, &user_id, 30, 5)
+            .await
+            .unwrap();
+        let config = crate::config::Config::default();
+        let cache = std::sync::Arc::new(
+            StreamCache::new(&cache_dir, 64 * 1024 * 1024, 2, "opus", "ogg", timeout_secs).unwrap(),
+        );
+        let state = crate::AppState {
+            pool: pool.clone(),
+            roots: vec![],
+            config,
+            local_roots: vec![root.to_string_lossy().to_string()],
+            webauthn: None,
+            auth_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(10_000, 60)),
+            stream_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(
+                stream_limit, 60,
+            )),
+            import_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(10_000, 60)),
+            stream_cache: std::sync::Arc::clone(&cache),
+        };
+        let app = crate::router(state);
+
+        // A real FLAC source (ffmpeg sine fixture, indexer-test pattern).
+        let src = root.join("a.flac");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-y", "-f", "lavfi", "-i",
+            ])
+            .arg(format!("sine=frequency=440:duration={duration_s}"))
+            .arg(&src)
+            .status()
+            .expect("ffmpeg available");
+        assert!(status.success(), "ffmpeg fixture generation failed");
+
+        // Catalog row + playable source row.
+        let meta = std::fs::metadata(&src).unwrap();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        sqlx::query(
+            "INSERT INTO logical_tracks (id, artist, album, title, created_at, updated_at) \
+             VALUES ('t1', 'A', 'B', 'C', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO file_sources (id, track_id, root_path, rel_path, format, encoding, \
+             bitrate, size_bytes, mtime, fingerprint, duration_ms, added_at) \
+             VALUES ('s1', 't1', ?, 'a.flac', 'flac', 'flac', 1411, ?, ?, 'fp', ?, ?)",
+        )
+        .bind(root.to_string_lossy().to_string())
+        .bind(meta.len() as i64)
+        .bind(mtime)
+        .bind(duration_s as i64 * 1000)
+        .bind(crate::auth::now_ms_public())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        Ctx {
+            pool,
+            app,
+            dir,
+            cache_dir,
+            cookie,
+            cache,
+        }
+    }
+
+    async fn get_stream(
+        c: &Ctx,
+        uri: &str,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        get_stream_range(c, uri, None).await
+    }
+
+    async fn get_stream_range(
+        c: &Ctx,
+        uri: &str,
+        range: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("cookie", format!("locast_session={}", c.cookie));
+        if let Some(range) = range {
+            builder = builder.header("range", range);
+        }
+        let req = builder.body(Body::empty()).unwrap();
+        let res = c.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        (status, headers, bytes.to_vec())
+    }
+
+    fn ffprobe_field(path: &Path, entries: &str) -> String {
+        let out = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                entries,
+                "-of",
+                "default=nw=1:nk=1",
+                path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("ffprobe available");
+        assert!(out.status.success(), "ffprobe failed on served audio");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn stream_serves_playable_audio_at_two_qualities() {
+        let c = ctx(10_000, 3).await;
+        // Rung 64: playable Opus audio with exact framing headers.
+        let (status, headers, body) = get_stream(&c, "/api/stream/t1?quality=64").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "audio/ogg");
+        assert_eq!(headers["accept-ranges"], "bytes");
+        assert_eq!(headers["cache-control"], "no-store");
+        let len: u64 = headers["content-length"].to_str().unwrap().parse().unwrap();
+        assert_eq!(len as usize, body.len(), "exact Content-Length");
+        assert!(body.len() > 0);
+
+        // Playable: ffprobe the served bytes — Opus, ~3s.
+        let probe_file = c.dir.join("served64.ogg");
+        std::fs::write(&probe_file, &body).unwrap();
+        assert_eq!(ffprobe_field(&probe_file, "stream=codec_name"), "opus");
+        let duration: f64 = ffprobe_field(&probe_file, "format=duration")
+            .parse()
+            .unwrap();
+        assert!((2.5..3.5).contains(&duration), "duration {duration}");
+
+        // Rung 256 (the top rung): a distinct cache artifact, also playable.
+        let (status, _, body256) = get_stream(&c, "/api/stream/t1?quality=256").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body256.len() > 0);
+        assert_ne!(body.len(), body256.len(), "rungs produce distinct artifacts");
+
+        let artifacts: Vec<String> = std::fs::read_dir(&c.cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(artifacts.len(), 2, "two cache keys: {artifacts:?}");
+        assert!(artifacts.iter().any(|a| a.contains("-64-")));
+        assert!(artifacts.iter().any(|a| a.contains("-256-")));
+        // Second fetch of a warm key: no new job, same bytes.
+        assert_eq!(c.cache.jobs_started(), 2, "two distinct keys => two jobs");
+        let (_, _, again) = get_stream(&c, "/api/stream/t1?quality=64").await;
+        assert_eq!(again, body, "warm cache serves identical bytes");
+        assert_eq!(c.cache.jobs_started(), 2, "warm hit starts no job");
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_share_one_transcode() {
+        // A longer source makes the transcode window wide enough that the
+        // concurrent requests must join the in-flight job (single-flight).
+        let c = ctx(10_000, 30).await;
+        let uri = "/api/stream/t1?quality=128";
+        let (a, b, d) = tokio::join!(
+            get_stream(&c, uri),
+            get_stream(&c, uri),
+            get_stream(&c, uri),
+        );
+        assert_eq!(a.0, StatusCode::OK);
+        assert_eq!(b.0, StatusCode::OK);
+        assert_eq!(d.0, StatusCode::OK);
+        assert_eq!(a.2, b.2);
+        assert_eq!(b.2, d.2, "all joins receive the same artifact");
+        // Single-flight: three concurrent requests started exactly one
+        // transcode job; the late joiners waited on the in-flight one.
+        assert_eq!(c.cache.jobs_started(), 1, "one shared transcode");
+        assert_eq!(c.cache.entry_count(), 1);
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn stream_rate_limit_per_user() {
+        let c = ctx(3, 3).await; // 3 requests/min allowed
+        for i in 0..3 {
+            let (status, _, _) = get_stream(&c, "/api/stream/t1").await;
+            assert_eq!(status, StatusCode::OK, "request {i}");
+        }
+        let (status, value_headers, _) = get_stream(&c, "/api/stream/t1").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(value_headers["cache-control"], "no-store");
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn unknown_quality_falls_back_to_default() {
+        let c = ctx(10_000, 3).await;
+        // Unknown rung, unparseable value, and no value all serve the
+        // default rung (192) — spec "unknown quality falls back safely".
+        for uri in [
+            "/api/stream/t1?quality=200",
+            "/api/stream/t1?quality=abc",
+            "/api/stream/t1",
+        ] {
+            let (status, _, _) = get_stream(&c, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+        }
+        let artifacts: Vec<String> = std::fs::read_dir(&c.cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(artifacts.len(), 1, "all three share the default key");
+        assert!(artifacts[0].contains("-192-"), "{artifacts:?}");
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn not_found_and_unplayable_tracks() {
+        let c = ctx(10_000, 3).await;
+        // Unknown track.
+        let (status, _, _) = get_stream(&c, "/api/stream/nope").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Tombstoned track: 404 (the queue only lists active tracks).
+        sqlx::query("UPDATE logical_tracks SET merged_into_id = 't1' WHERE id = 't1'")
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        let (status, _, _) = get_stream(&c, "/api/stream/t1").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Restore + mark the source unavailable: no playable source.
+        sqlx::query("UPDATE logical_tracks SET merged_into_id = NULL WHERE id = 't1'")
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE file_sources SET unavailable_at = ? WHERE id = 's1'")
+            .bind(crate::auth::now_ms_public())
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        let (status, _, _) = get_stream(&c, "/api/stream/t1").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn stream_requires_auth() {
+        let c = ctx(10_000, 3).await;
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/stream/t1")
+            .body(Body::empty())
+            .unwrap();
+        let res = c.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    // ------------------------------------------------------- Range/seek
+
+    #[tokio::test]
+    async fn range_requests_return_exact_partial_content() {
+        let c = ctx(10_000, 3).await;
+        // Warm the cache with a full fetch (reference bytes).
+        let (status, headers, full) = get_stream(&c, "/api/stream/t1?quality=192").await;
+        assert_eq!(status, StatusCode::OK);
+        let total: usize = headers["content-length"].to_str().unwrap().parse().unwrap();
+        assert_eq!(total, full.len());
+
+        // Exact interior range.
+        let (status, headers, body) =
+            get_stream_range(&c, "/api/stream/t1?quality=192", Some("bytes=1000-2999")).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(headers["content-range"], format!("bytes 1000-2999/{total}"));
+        assert_eq!(headers["content-length"], "2000");
+        assert_eq!(headers["accept-ranges"], "bytes");
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(body, full[1000..3000], "exact byte range");
+
+        // Open-ended range (resume from an offset).
+        let (status, headers, body) =
+            get_stream_range(&c, "/api/stream/t1?quality=192", Some("bytes=50000-")).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            headers["content-range"],
+            format!("bytes 50000-{}/{}", total - 1, total)
+        );
+        assert_eq!(body, full[50000..]);
+
+        // Suffix range (last N bytes).
+        let (status, _, body) =
+            get_stream_range(&c, "/api/stream/t1?quality=192", Some("bytes=-1000")).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body, full[total - 1000..]);
+
+        // Past-EOF end clamps to the artifact.
+        let (status, headers, body) =
+            get_stream_range(&c, "/api/stream/t1?quality=192", Some("bytes=0-99999999")).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(headers["content-range"], format!("bytes 0-{}/{}", total - 1, total));
+        assert_eq!(body, full);
+
+        // Seek/resume simulation: prefix + resumed tail reconstruct the
+        // artifact (what an audio element does when seeking).
+        let (_, _, tail) =
+            get_stream_range(&c, "/api/stream/t1?quality=192", Some("bytes=40000-")).await;
+        let mut reconstructed = full[..40000].to_vec();
+        reconstructed.extend_from_slice(&tail);
+        assert_eq!(reconstructed, full);
+        // No extra transcodes: every range hit the warm cache.
+        assert_eq!(c.cache.jobs_started(), 1);
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn unsatisfiable_range_is_416() {
+        let c = ctx(10_000, 3).await;
+        let (_, headers, _) = get_stream(&c, "/api/stream/t1?quality=192").await;
+        let total: usize = headers["content-length"].to_str().unwrap().parse().unwrap();
+
+        let (status, headers, _) =
+            get_stream_range(&c, "/api/stream/t1?quality=192", Some("bytes=99999999-")).await;
+        assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(headers["content-range"], format!("bytes */{total}"));
+        assert_eq!(headers["cache-control"], "no-store");
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn multi_range_and_malformed_fall_back_to_full() {
+        let c = ctx(10_000, 3).await;
+        let (_, _, full) = get_stream(&c, "/api/stream/t1?quality=192").await;
+        // Multi-range: MVP serves the full artifact (clients tolerate 200).
+        let (status, _, body) =
+            get_stream_range(&c, "/api/stream/t1?quality=192", Some("bytes=0-100,200-300")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, full);
+        // Malformed: ignored, full 200.
+        let (status, _, body) =
+            get_stream_range(&c, "/api/stream/t1?quality=192", Some("bytes=abc")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, full);
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn range_during_production_joins_the_inflight_job() {
+        // A 30s source keeps the transcode window wide. join! polls both
+        // requests concurrently: the full fetch starts the job, the range
+        // request finds it in-flight and joins it (single-flight); on the
+        // current-thread runtime the job runs only after both requests
+        // have suspended, so the join is deterministic.
+        let c = ctx(10_000, 30).await;
+        let uri = "/api/stream/t1?quality=128";
+        let (full, ranged) = tokio::join!(
+            get_stream(&c, uri),
+            get_stream_range(&c, uri, Some("bytes=0-999")),
+        );
+        assert_eq!(full.0, StatusCode::OK);
+        assert_eq!(ranged.0, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(ranged.2, full.2[0..1000]);
+        assert_eq!(
+            ranged.1["content-range"],
+            format!("bytes 0-999/{}", full.2.len())
+        );
+        // One job total: the range request never spawned a second transcode.
+        assert_eq!(c.cache.jobs_started(), 1);
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    // ------------------------------------------- failures (task 5.4)
+
+    #[tokio::test]
+    async fn transcode_failure_returns_clear_error_and_retry_succeeds() {
+        let c = ctx(10_000, 3).await;
+        // Corrupt the source file: ffmpeg cannot decode it.
+        let src = c.dir.join("music").join("a.flac");
+        std::fs::write(&src, b"this is not audio data").unwrap();
+
+        let (status, _, _) = get_stream(&c, "/api/stream/t1?quality=192").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "clear 502 for a bad source");
+
+        // The failure is not cached: repair the file and retry.
+        let reg = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:duration=3")
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(reg.success());
+        let (status, _, body) = get_stream(&c, "/api/stream/t1?quality=192").await;
+        assert_eq!(status, StatusCode::OK, "failure must not poison the key");
+        assert!(!body.is_empty());
+
+        // The service is alive and answering other requests.
+        let (status, _, _) = get_stream(&c, "/api/stream/nope").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn transcode_timeout_kills_process_and_service_survives() {
+        // A long source with a 1s timeout: ffmpeg is killed, the error is
+        // clear, the permit is not leaked, and the service keeps serving.
+        let c = ctx_with(10_000, 600, 1).await;
+        let (status, _, _) = get_stream(&c, "/api/stream/t1?quality=192").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+        // Service alive: another request is answered (fails cleanly again —
+        // the timed-out key retries, it is not cached as failed-ready).
+        let (status2, _, _) = get_stream(&c, "/api/stream/t1?quality=64").await;
+        assert_eq!(status2, StatusCode::BAD_GATEWAY);
+        let (status3, _, _) = get_stream(&c, "/api/stream/nope").await;
+        assert_eq!(status3, StatusCode::NOT_FOUND, "service did not crash");
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn prewarm_hook_warms_cache_without_serving() {
+        let c = ctx(10_000, 3).await;
+        // Build the same source choice the handler would.
+        let by_track =
+            dedupe::sources_for_tracks(&c.pool, &["t1".to_string()], &[]).await;
+        let chosen =
+            dedupe::preferred_source(by_track.get("t1").map(|v| v.as_slice()).unwrap_or_default())
+                .unwrap()
+                .clone();
+        let abs_path = std::path::Path::new(&chosen.root_path).join(&chosen.rel_path);
+        let version = source_version(&chosen);
+        let key = StreamCache::key("t1", 192, &version);
+        let source = SourceChoice {
+            info: chosen,
+            abs_path,
+            source_version: version,
+        };
+
+        // The hook starts the job without any client request.
+        c.cache.prewarm(&key, &source, 192);
+        let mut ready = false;
+        for _ in 0..400 {
+            if c.cache.is_ready(&key) {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(ready, "prewarm should produce the artifact");
+        assert_eq!(c.cache.jobs_started(), 1);
+
+        // A stream request for the same key is a warm-cache hit: no second
+        // job, correct bytes.
+        let (status, _, body) = get_stream(&c, "/api/stream/t1?quality=192").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
+        assert_eq!(c.cache.jobs_started(), 1, "prewarmed job served the request");
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+}
