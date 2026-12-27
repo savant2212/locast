@@ -1,0 +1,1490 @@
+//! Library indexing: root walking, ffprobe probing, layered fingerprinting and
+//! file-source upsert (design.md Decision 3). Runs off the request path
+//! (startup background task, scheduled rescan, manual trigger).
+
+use std::{
+    fs,
+    path::Path,
+    process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, mpsc,
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
+use uuid::Uuid;
+
+use crate::config::{RootConfig, WatcherMode};
+
+/// Audio file extensions considered for probing (probe failure still skips
+/// gracefully, extensions are only a first filter).
+const AUDIO_EXTS: &[&str] = &[
+    "flac", "mp3", "ogg", "opus", "wav", "m4a", "aac", "m4b", "wma", "ape", "alac", "aiff", "aif",
+    "mp4", "m4v",
+];
+
+#[derive(Debug, Clone)]
+pub struct ProbedAudio {
+    pub duration_ms: i64,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub genre: Option<String>,
+    pub year: Option<i64>,
+    pub format: Option<String>,
+    pub encoding: Option<String>,
+    pub bitrate: Option<i64>,
+    /// Canonical (lowercase, hyphenated) MusicBrainz identifiers from file
+    /// tags (task 8.1); `None` when absent or not a valid UUID.
+    pub recording_mbid: Option<String>,
+    pub artist_mbid: Option<String>,
+    pub release_mbid: Option<String>,
+    pub release_group_mbid: Option<String>,
+}
+
+/// Normalize a MusicBrainz identifier tag value to the canonical
+/// lowercase-hyphenated UUID form. Accepts the spellings taggers emit
+/// (hyphenated, braced, bare, `urn:uuid:`); anything that is not a UUID
+/// is dropped rather than stored as garbage.
+pub fn normalize_mbid(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    uuid::Uuid::parse_str(trimmed)
+        .ok()
+        .map(|u| u.to_string())
+}
+
+/// Tag-name aliases per MBID identity (Vorbis/Picard keys, legacy
+/// spellings, and ID3 TXXX descriptions). Matched case-insensitively
+/// against the probed tag map — taggers preserve arbitrary key case.
+const MBID_TAG_ALIASES: [(&str, &[&str]); 4] = [
+    (
+        "recording_mbid",
+        &[
+            "musicbrainz_recordingid",
+            "musicbrainz_trackid",
+            "musicbrainz recording id",
+        ],
+    ),
+    (
+        "artist_mbid",
+        &[
+            "musicbrainz_artistid",
+            "musicbrainz artist id",
+        ],
+    ),
+    (
+        "release_mbid",
+        &[
+            "musicbrainz_releaseid",
+            "musicbrainz_albumid",
+            "musicbrainz album id",
+        ],
+    ),
+    (
+        "release_group_mbid",
+        &[
+            "musicbrainz_releasegroupid",
+            "musicbrainz release group id",
+        ],
+    ),
+];
+
+#[derive(Debug, Default)]
+pub struct ScanReport {
+    pub added: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// Probe a file with ffprobe (JSON). Errors are clear and named; unsupported or
+/// corrupt files surface as `Err` and are skipped by the scanner.
+pub fn probe(path: &Path) -> Result<ProbedAudio, String> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("ffprobe failed to run for {}: {e}", path.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "ffprobe could not decode {}: {}",
+            path.display(),
+            stderr.trim()
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("ffprobe JSON parse failed for {}: {e}", path.display()))?;
+    let format = value.get("format").ok_or_else(|| {
+        format!("ffprobe output missing format for {}", path.display())
+    })?;
+    let duration_s: f64 = format
+        .get("duration")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("ffprobe missing duration for {}", path.display()))?;
+    let tags = format.get("tags").cloned().unwrap_or(serde_json::Value::Null);
+    // Tag keys are matched case-insensitively: taggers preserve whatever
+    // case the writer used (Vorbis lower, ID3 TXXX mixed, native FLAC upper).
+    let tag_map: std::collections::HashMap<String, String> = match tags.as_object() {
+        Some(map) => map
+            .iter()
+            .filter_map(|(k, v)| {
+                v.as_str().map(|s| (k.to_ascii_lowercase(), s.trim().to_string()))
+            })
+            .filter(|(_, v)| !v.is_empty())
+            .collect(),
+        None => std::collections::HashMap::new(),
+    };
+    let tag = |key: &str| tag_map.get(key).cloned();
+    let year = tag("date")
+        .or_else(|| tag("year"))
+        .and_then(|s| s.get(..4).and_then(|y| y.parse::<i64>().ok()));
+    let bitrate = format
+        .get("bit_rate")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|b| b as i64);
+    let encoding = value
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .and_then(|a| a.first())
+        .and_then(|s| s.get("codec_name"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let mut mbids: [Option<String>; 4] = [None, None, None, None];
+    for (slot, aliases) in MBID_TAG_ALIASES.iter().enumerate() {
+        for alias in aliases.1 {
+            if let Some(value) = tag_map.get(*alias) {
+                if let Some(normalized) = normalize_mbid(value) {
+                    mbids[slot] = Some(normalized);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(ProbedAudio {
+        duration_ms: (duration_s * 1000.0).round() as i64,
+        title: tag("title"),
+        artist: tag("artist"),
+        album: tag("album"),
+        genre: tag("genre"),
+        year,
+        format: format.get("format_name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        encoding,
+        bitrate,
+        recording_mbid: mbids[0].take(),
+        artist_mbid: mbids[1].take(),
+        release_mbid: mbids[2].take(),
+        release_group_mbid: mbids[3].take(),
+    })
+}
+
+/// Sampled fingerprint: SHA-256 of first 1 MB + last 1 MB + size. Cheap enough
+/// for NAS-backed libraries; full hash is on-demand only.
+pub fn sampled_fingerprint(path: &Path) -> Result<String, String> {
+    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let size = data.len() as i64;
+    let mut hasher = Sha256::new();
+    let head = &data[..data.len().min(1_048_576)];
+    hasher.update(head);
+    if data.len() > 1_048_576 {
+        let tail = &data[data.len() - 1_048_576..];
+        hasher.update(tail);
+    }
+    hasher.update(size.to_le_bytes());
+    Ok(data_encoding::HEXLOWER.encode(hasher.finalize().as_ref()))
+}
+
+/// Full content hash — on-demand only (admin action / fingerprint-change
+/// investigation), never on the scan path.
+pub fn full_fingerprint(path: &Path) -> Result<String, String> {
+    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&data);
+    hasher.update((data.len() as i64).to_le_bytes());
+    Ok(data_encoding::HEXLOWER.encode(hasher.finalize().as_ref()))
+}
+
+fn is_audio(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| AUDIO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// Walk one root and upsert file sources. Files that cannot be probed are
+/// logged and skipped; (size, mtime) unchanged rows are left untouched;
+/// files no longer present on disk are marked unavailable (the logical track
+/// survives if another source remains).
+/// Serializes whole-tree scans process-wide. Triggers (startup scan,
+/// poll watcher, scheduled rescan, manual admin trigger) can overlap on
+/// slow mounts — a real 1.8 TB SMB library scanned in ~20 min while a
+/// 300 s poll tick fired mid-scan, and two concurrent walkers raced the
+/// provisional track check-then-insert (UNIQUE-constraint skips +
+/// orphaned source-less tracks). Queued scans run after the current one
+/// finishes, so changes made mid-scan are still caught by the next pass.
+static SCAN_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn scan_root(pool: &SqlitePool, root: &RootConfig) -> ScanReport {
+    let _scan_serialized = SCAN_GUARD.lock().await;
+    let mut report = ScanReport::default();
+    let base = &root.path;
+    let mut stack = vec![base.clone()];
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                // Temporarily unavailable mount / permission issue: log and
+                // leave catalog entries alone (design.md Decision 3).
+                report.errors.push(format!("read_dir {}: {err}", dir.display()));
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if file_type.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !file_type.is_file() || !is_audio(&path) {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            seen.insert(rel.clone());
+            match scan_file(pool, root, &rel, &path).await {
+                Ok(Outcome::Added) => report.added += 1,
+                Ok(Outcome::Updated) => report.updated += 1,
+                Ok(Outcome::Unchanged) => report.unchanged += 1,
+                Err(err) => {
+                    report.skipped += 1;
+                    tracing::warn!(error = %err, "skipping file");
+                }
+            }
+        }
+    }
+    mark_missing_unavailable(pool, root, &seen).await;
+    report
+}
+
+/// Mark file sources under `root` that were not seen in this walk as
+/// unavailable (kept for history; logical track survives via other sources).
+async fn mark_missing_unavailable(
+    pool: &SqlitePool,
+    root: &RootConfig,
+    seen: &std::collections::HashSet<String>,
+) {
+    let root_str = root.path.to_string_lossy().to_string();
+    let existing: Vec<(String,)> = match sqlx::query_as(
+        "SELECT rel_path FROM file_sources WHERE root_path = ? AND unavailable_at IS NULL",
+    )
+    .bind(&root_str)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to load sources for removal marking");
+            return;
+        }
+    };
+    for (rel,) in existing {
+        if !seen.contains(&rel) {
+            let _ = sqlx::query(
+                "UPDATE file_sources SET unavailable_at = ? WHERE root_path = ? AND rel_path = ?",
+            )
+            .bind(now_ms())
+            .bind(&root_str)
+            .bind(&rel)
+            .execute(pool)
+            .await;
+            tracing::info!(root = %root_str, rel = %rel, "source marked unavailable");
+        }
+    }
+}
+
+enum Outcome {
+    Added,
+    Updated,
+    Unchanged,
+}
+
+/// True when a catalog field carries real content (non-NULL, non-blank).
+fn has_text(v: &Option<String>) -> bool {
+    v.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Fill empty probed fields from the library path + filename (change:
+/// metadata-completion; design.md Decisions 3–5). Tags win: only
+/// empty/whitespace fields are derived, and nothing stored is ever
+/// overwritten — the COALESCE-empty-only backfill on the update path
+/// enforces the same invariant at the SQL layer.
+fn fill_derived(probed: &mut ProbedAudio, rel: &str, path: &Path) {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().trim().to_string())
+        .unwrap_or_default();
+    let parts: Vec<&str> = rel.split('/').collect();
+    let dir_segs: Vec<String> = parts[..parts.len() - 1].iter().map(|s| s.to_string()).collect();
+    let (dir_artist, dir_album) = crate::pathmeta::derive_from_dirs(&dir_segs, &stem);
+    let names = crate::pathmeta::parse_filename(&stem, dir_artist.as_deref());
+    if !has_text(&probed.artist) {
+        probed.artist = dir_artist.or(names.artist);
+    }
+    if !has_text(&probed.album) {
+        probed.album = dir_album;
+    }
+    if !has_text(&probed.title) {
+        probed.title = names.title;
+    }
+}
+
+async fn scan_file(
+    pool: &SqlitePool,
+    root: &RootConfig,
+    rel: &str,
+    path: &Path,
+) -> Result<Outcome, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let size = meta.len() as i64;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default();
+
+    let existing: Option<(
+        String,
+        String,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT f.id, f.track_id, f.size_bytes, f.mtime, f.fingerprint, \
+         t.title, t.artist, t.album \
+         FROM file_sources f LEFT JOIN logical_tracks t ON t.id = f.track_id \
+         WHERE f.root_path = ? AND f.rel_path = ?",
+    )
+    .bind(root.path.to_string_lossy().as_ref())
+    .bind(rel)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("db lookup {rel}: {e}"))?;
+
+    if let Some((
+        id,
+        track_id,
+        old_size,
+        old_mtime,
+        old_fp,
+        track_title,
+        track_artist,
+        track_album,
+    )) = existing
+    {
+        // Unchanged = size+mtime match AND the catalogued track carries
+        // all three display fields. An empty artist/album/title (legacy
+        // untagged row) re-probes so tag/derivation healing can land on a
+        // later scan (change: metadata-completion, design Decision 5).
+        if old_size == size
+            && old_mtime == mtime
+            && has_text(&track_title)
+            && has_text(&track_artist)
+            && has_text(&track_album)
+        {
+            return Ok(Outcome::Unchanged);
+        }
+        let mut probed = probe(path)?;
+        fill_derived(&mut probed, rel, path);
+        let fingerprint = sampled_fingerprint(path)?;
+        sqlx::query(
+            "UPDATE file_sources SET size_bytes = ?, mtime = ?, fingerprint = ?, duration_ms = ?, \
+             format = ?, encoding = ?, bitrate = ?, unavailable_at = NULL WHERE id = ?",
+        )
+        .bind(size)
+        .bind(mtime)
+        .bind(fingerprint)
+        .bind(probed.duration_ms)
+        .bind(probed.format)
+        .bind(probed.encoding)
+        .bind(probed.bitrate)
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db update {rel}: {e}"))?;
+        // Backfill metadata the logical track does not have yet (an
+        // existing value is never overwritten): title/artist/album/genre/
+        // year plus MBID identities. This is also how legacy NULL-title
+        // rows heal on rescan (the re-probe above).
+        sqlx::query(
+            "UPDATE logical_tracks SET \
+               title = COALESCE(NULLIF(TRIM(title), ''), ?), \
+               artist = COALESCE(NULLIF(TRIM(artist), ''), ?), \
+               album = COALESCE(NULLIF(TRIM(album), ''), ?), \
+               genre = COALESCE(NULLIF(TRIM(genre), ''), ?), \
+               year = COALESCE(year, ?), \
+               recording_mbid = COALESCE(recording_mbid, ?), \
+               artist_mbid = COALESCE(artist_mbid, ?), \
+               release_mbid = COALESCE(release_mbid, ?), \
+               release_group_mbid = COALESCE(release_group_mbid, ?), \
+               updated_at = ? WHERE id = ?",
+        )
+        .bind(probed.title.as_deref())
+        .bind(probed.artist.as_deref())
+        .bind(probed.album.as_deref())
+        .bind(probed.genre.as_deref())
+        .bind(probed.year)
+        .bind(probed.recording_mbid.as_deref())
+        .bind(probed.artist_mbid.as_deref())
+        .bind(probed.release_mbid.as_deref())
+        .bind(probed.release_group_mbid.as_deref())
+        .bind(now_ms())
+        .bind(&track_id)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db mbid backfill {rel}: {e}"))?;
+        let _ = old_fp;
+        return Ok(Outcome::Updated);
+    }
+
+    let mut probed = probe(path)?;
+    fill_derived(&mut probed, rel, path);
+    let fingerprint = sampled_fingerprint(path)?;
+    let source_id = Uuid::new_v4().to_string();
+    let track_id = Uuid::new_v4().to_string();
+    // Provisional logical track first (FK on file_sources.track_id);
+    // dedupe (2.3) consolidates tracks afterwards.
+    sqlx::query(
+        "INSERT INTO logical_tracks (id, artist, album, title, genre, year, \
+         recording_mbid, artist_mbid, release_mbid, release_group_mbid, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&track_id)
+    .bind(probed.artist.as_deref())
+    .bind(probed.album.as_deref())
+    .bind(probed.title.as_deref())
+    .bind(probed.genre.as_deref())
+    .bind(probed.year)
+    .bind(probed.recording_mbid.as_deref())
+    .bind(probed.artist_mbid.as_deref())
+    .bind(probed.release_mbid.as_deref())
+    .bind(probed.release_group_mbid.as_deref())
+    .bind(now_ms())
+    .bind(now_ms())
+    .execute(pool)
+    .await
+    .map_err(|e| format!("db track insert {rel}: {e}"))?;
+    let insert_res = sqlx::query(
+        "INSERT INTO file_sources (id, track_id, root_path, rel_path, format, encoding, bitrate, \
+         size_bytes, mtime, fingerprint, duration_ms, added_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(source_id)
+    .bind(&track_id)
+    .bind(root.path.to_string_lossy().as_ref())
+    .bind(rel)
+    .bind(probed.format)
+    .bind(probed.encoding)
+    .bind(probed.bitrate)
+    .bind(size)
+    .bind(mtime)
+    .bind(fingerprint)
+    .bind(probed.duration_ms)
+    .bind(now_ms())
+    .execute(pool)
+    .await;
+    if let Err(err) = insert_res {
+        // Defense in depth: scan serialization (SCAN_GUARD) should make
+        // this unreachable, but a UNIQUE violation means another walker
+        // won the row between our existence check and insert. Treat the
+        // file as handled, drop the orphaned provisional track (nothing
+        // references it — a playable track needs a source), and move on.
+        if err.to_string().contains("UNIQUE constraint failed") {
+            let _ = sqlx::query("DELETE FROM logical_tracks WHERE id = ?")
+                .bind(&track_id)
+                .execute(pool)
+                .await;
+            return Ok(Outcome::Unchanged);
+        }
+        return Err(format!("db insert {rel}: {err}"));
+    }
+    Ok(Outcome::Added)
+}
+
+/// Scan all configured roots (used by startup background task and manual
+/// trigger; scheduled/watch-driven rescans land with task 2.2), then run the
+/// dedupe pass over the resulting sources, then trigger enrichment for any
+/// newly indexed MBIDs (task 8.2: runs after each completed library index).
+pub async fn scan_all_roots(
+    pool: &SqlitePool,
+    roots: &[RootConfig],
+    enrich: &crate::config::EnrichmentConfig,
+) -> Vec<ScanReport> {
+    let mut reports = Vec::new();
+    for root in roots {
+        let mode = root.watcher;
+        let report = scan_root(pool, root).await;
+        tracing::info!(
+            root = %root.path.display(),
+            watcher = ?mode,
+            added = report.added,
+            updated = report.updated,
+            unchanged = report.unchanged,
+            skipped = report.skipped,
+            "scan complete"
+        );
+        reports.push(report);
+    }
+    let local_roots: Vec<String> = roots
+        .iter()
+        .filter(|r| r.kind == crate::config::RootKind::Local)
+        .map(|r| r.path.to_string_lossy().to_string())
+        .collect();
+    let dedupe = crate::dedupe::dedupe_pass(pool, &local_roots).await;
+    if dedupe.merged_groups > 0 || dedupe.review_opened > 0 {
+        tracing::info!(
+            merged_groups = dedupe.merged_groups,
+            merged_sources = dedupe.merged_sources,
+            review_opened = dedupe.review_opened,
+            "dedupe pass complete"
+        );
+    }
+    let enqueued = crate::enrich::trigger_after_index(pool, enrich).await;
+    if enqueued > 0 {
+        tracing::info!(enqueued, "enrichment triggered after index");
+    }
+    reports
+}
+
+/// Spawn the startup scan off the request path.
+pub fn spawn_startup_scan(
+    pool: SqlitePool,
+    roots: Vec<RootConfig>,
+    enrich: crate::config::EnrichmentConfig,
+) {
+    if roots.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        scan_all_roots(&pool, &roots, &enrich).await;
+    });
+}
+
+/// Directory snapshot for NAS polling: rel path -> (size, mtime).
+fn dir_snapshot(root: &Path) -> std::collections::HashMap<String, (i64, i64)> {
+    let mut map = std::collections::HashMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                match entry.file_type() {
+                    Ok(ft) if ft.is_dir() => stack.push(path),
+                    Ok(ft) if ft.is_file() => {
+                        let rel = path
+                            .strip_prefix(root)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if let Ok(meta) = fs::metadata(&path) {
+                            let size = meta.len() as i64;
+                            let mtime = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or_default();
+                            map.insert(rel, (size, mtime));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Spawn rescan machinery off the request path:
+/// - scheduled full scans of all roots (`schedule_secs`);
+/// - per-root change detection: native OS watcher for local roots
+///   (inotify / FSEvents / ReadDirectoryChangesW via `notify`), directory
+///   polling for NAS / poll-mode roots;
+/// - debounced rescan of the affected root on change.
+pub fn spawn_rescan_scheduler(
+    pool: SqlitePool,
+    roots: Vec<RootConfig>,
+    schedule_secs: u64,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    enrich: crate::config::EnrichmentConfig,
+) {
+    if roots.is_empty() {
+        return;
+    }
+    let handle = tokio::runtime::Handle::current();
+
+    // Scheduled full rescan. The first tick waits one full interval: the
+    // startup scan (spawn_startup_scan) owns t=0, and two concurrent
+    // scans would race the provisional track check-then-insert (a losing
+    // scan leaves an orphaned source-less track).
+    {
+        let pool = pool.clone();
+        let roots = roots.clone();
+        let enrich = enrich.clone();
+        let shutdown = shutdown.clone();
+        let period = std::time::Duration::from_secs(schedule_secs);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval_at(
+                tokio::time::Instant::now() + period,
+                period,
+            );
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                scan_all_roots(&pool, &roots, &enrich).await;
+            }
+        });
+    }
+
+    for root in roots.clone() {
+        let pool = pool.clone();
+        let shutdown = shutdown.clone();
+        let poll = root.watcher == crate::config::WatcherMode::Poll
+            || root.kind == crate::config::RootKind::Nas;
+        if poll {
+            // NAS / poll mode: directory diff on interval.
+            tokio::spawn(async move {
+                let mut prev = dir_snapshot(&root.path);
+                // First tick waits one full interval (same reasoning as
+                // the scheduled rescan): tokio's `interval` fires
+                // immediately, and a t=0 diff scan would race the
+                // startup scan over the same tree (real-library finding:
+                // UNIQUE-constraint skips on overlapping walkers).
+                let mut ticker = tokio::time::interval_at(
+                    tokio::time::Instant::now()
+                        + std::time::Duration::from_secs(root.poll_interval_secs),
+                    std::time::Duration::from_secs(root.poll_interval_secs),
+                );
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let now = dir_snapshot(&root.path);
+                    if now != prev {
+                        prev = now;
+                        scan_root(&pool, &root).await;
+                    }
+                }
+            });
+        } else if root.watcher != crate::config::WatcherMode::Off {
+            // Native watcher thread with debounce; scans run on the runtime.
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
+                let mut watcher = match notify::recommended_watcher(move |res| {
+                    let _ = tx.send(res);
+                }) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        tracing::error!(error = %err, root = %root.path.display(), "watcher unavailable");
+                        return;
+                    }
+                };
+                use notify::Watcher as _;
+                if watcher
+                    .watch(&root.path, notify::RecursiveMode::Recursive)
+                    .is_err()
+                {
+                    tracing::error!(root = %root.path.display(), "watcher watch failed");
+                    return;
+                }
+                loop {
+                    match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                        Ok(Ok(_event)) => {
+                            // Debounce: drain events for 500ms, then scan once.
+                            let mut quiet = false;
+                            while !quiet {
+                                quiet = true;
+                                while let Ok(Ok(_)) = rx.recv_timeout(std::time::Duration::from_millis(500))
+                                {
+                                    quiet = false;
+                                }
+                            }
+                            if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            let pool = pool.clone();
+                            let root = root.clone();
+                            handle.block_on(async move {
+                                scan_root(&pool, &root).await;
+                            });
+                        }
+                        Ok(Err(err)) => tracing::warn!(error = %err, "watcher event error"),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_audio(path: &Path, title: &str, artist: &str) {
+        make_audio_full(path, title, artist, "Test Album", 2);
+    }
+
+    fn make_audio_full(path: &Path, title: &str, artist: &str, album: &str, duration_s: u32) {
+        make_audio_with_extras(path, title, artist, album, duration_s, &[]);
+    }
+
+    /// Fixture with extra tag pairs (MBID spellings, case variants, ...).
+    fn make_audio_with_extras(
+        path: &Path,
+        title: &str,
+        artist: &str,
+        album: &str,
+        duration_s: u32,
+        extras: &[(&str, String)],
+    ) {
+        let mut args: Vec<String> = vec![
+            "-v".into(),
+            "error".into(),
+            "-y".into(),
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            format!("sine=frequency=440:duration={duration_s}"),
+            "-metadata".into(),
+            format!("title={title}"),
+            "-metadata".into(),
+            format!("artist={artist}"),
+            "-metadata".into(),
+            format!("album={album}"),
+            "-metadata".into(),
+            "genre=Test Genre".into(),
+            "-metadata".into(),
+            "date=2020".into(),
+        ];
+        for (key, value) in extras {
+            args.push("-metadata".into());
+            args.push(format!("{key}={value}"));
+        }
+        args.push(path.to_str().unwrap().to_string());
+        let status = Command::new("ffmpeg").args(&args).status().expect("ffmpeg available");
+        assert!(status.success(), "ffmpeg fixture generation failed");
+    }
+
+    #[test]
+    fn normalize_mbid_accepts_common_spellings_and_drops_garbage() {
+        let canonical = "11111111-2222-3333-4444-555555555555";
+        for spelling in [
+            canonical,
+            &canonical.to_uppercase(),
+            &format!("{{{canonical}}}"),
+            &canonical.replace('-', ""),
+            &format!("urn:uuid:{canonical}"),
+            &format!("  {canonical}  "),
+        ] {
+            assert_eq!(
+                crate::indexer::normalize_mbid(spelling).as_deref(),
+                Some(canonical),
+                "spelling {spelling:?}"
+            );
+        }
+        assert_eq!(crate::indexer::normalize_mbid("not-a-uuid"), None);
+        assert_eq!(crate::indexer::normalize_mbid(""), None);
+    }
+
+    #[tokio::test]
+    async fn mbid_tags_are_extracted_and_stored_canonical() {
+        let dir = std::env::temp_dir().join(format!("locast-mbid-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        fs::create_dir_all(&root).unwrap();
+        // Mixed tag-name spellings and UUID cases, as different taggers emit.
+        let rec = "AABBCCDD-EEFF-0011-2233-445566778899";
+        let artist = "12345678-1234-1234-1234-123456789abc";
+        let release_group = "{99887766-5544-3322-1100-aabbccddeeff}";
+        make_audio_with_extras(
+            &root.join("t.flac"),
+            "Tagged",
+            "Band",
+            "Album",
+            2,
+            &[
+                ("musicbrainz_recordingid", rec.to_string()),
+                ("MUSICBRAINZ_ARTISTID", artist.to_uppercase()),
+                ("MusicBrainz Album Id", "00000000-1111-2222-3333-444455556666".into()),
+                ("musicbrainz_releasegroupid", release_group.to_string()),
+                ("musicbrainz_trackid", "garbage-not-a-uuid".into()),
+            ],
+        );
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg_root = crate::config::RootConfig {
+            path: root.clone(),
+            kind: crate::config::RootKind::Local,
+            watcher: crate::config::WatcherMode::Off,
+            poll_interval_secs: 300,
+        };
+        crate::indexer::scan_all_roots(&pool, &[cfg_root], &crate::config::EnrichmentConfig::default()).await;
+
+        let row: (Option<String>, Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT recording_mbid, artist_mbid, release_mbid, release_group_mbid \
+                 FROM logical_tracks",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            row.0.as_deref(),
+            Some("aabbccdd-eeff-0011-2233-445566778899"),
+            "recording MBID stored canonical: {row:?}"
+        );
+        assert_eq!(
+            row.1.as_deref(),
+            Some("12345678-1234-1234-1234-123456789abc"),
+            "artist MBID (uppercase spelling) stored canonical: {row:?}"
+        );
+        assert_eq!(row.2.as_deref(), Some("00000000-1111-2222-3333-444455556666"));
+        assert_eq!(
+            row.3.as_deref(),
+            Some("99887766-5544-3322-1100-aabbccddeeff"),
+            "braced release-group MBID stored canonical: {row:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn mbid_equality_resolves_differing_tag_spellings() {
+        let dir = std::env::temp_dir().join(format!("locast-mbid-eq-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        fs::create_dir_all(&root).unwrap();
+        // Same recording MBID, different tag spellings (recordingid vs
+        // legacy trackid, plain vs braced/upper UUID) AND differing text
+        // tags (remaster title) — text grouping cannot see these; MBID
+        // equality must resolve them into one logical track.
+        let rec = "aabbccdd-eeff-0011-2233-445566778899";
+        make_audio_with_extras(
+            &root.join("a.flac"),
+            "Same Song",
+            "Mötley Crüe",
+            "Album X",
+            2,
+            &[("musicbrainz_recordingid", rec.into())],
+        );
+        make_audio_with_extras(
+            &root.join("b.flac"),
+            "Same Song (Remaster)",
+            "MOTLEY CRUE",
+            "Album X (Deluxe)",
+            2,
+            &[(
+                "musicbrainz_trackid",
+                format!("{{{}}}", rec.to_uppercase()),
+            )],
+        );
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg_root = crate::config::RootConfig {
+            path: root.clone(),
+            kind: crate::config::RootKind::Local,
+            watcher: crate::config::WatcherMode::Off,
+            poll_interval_secs: 300,
+        };
+        crate::indexer::scan_all_roots(&pool, &[cfg_root], &crate::config::EnrichmentConfig::default()).await;
+
+        // Both sources now sit on one surviving track; the donor is tombstoned.
+        let (live, tombstoned): (i64, i64) = sqlx::query_as(
+            "SELECT \
+               (SELECT COUNT(*) FROM logical_tracks WHERE merged_into_id IS NULL), \
+               (SELECT COUNT(*) FROM logical_tracks WHERE merged_into_id IS NOT NULL)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((live, tombstoned), (1, 1), "MBID equality merged the pair");
+        let (mbid, group_key): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT recording_mbid, group_key FROM logical_tracks WHERE merged_into_id IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(mbid.as_deref(), Some(rec), "canonical MBID kept on the target");
+        assert_eq!(
+            group_key.as_deref(),
+            Some(format!("mbid:{rec}").as_str()),
+            "merge recorded under the MBID group key: {group_key:?}"
+        );
+        let sources_on_target: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM file_sources s JOIN logical_tracks t ON t.id = s.track_id \
+             WHERE t.merged_into_id IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(sources_on_target.0, 2, "both file sources attached");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn dedupe_merges_clean_clusters_and_opens_reviews() {
+        let dir = std::env::temp_dir().join(format!("locast-dedupe-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        fs::create_dir_all(&root).unwrap();
+        // Clean cluster: same normalized key (case/diacritic variants), 2s vs 3s.
+        make_audio_full(&root.join("a.flac"), "Same Song", "Mötley Crüe", "Album X", 2);
+        make_audio_full(&root.join("b.flac"), "Same Song", "MOTLEY CRUE", "Album X", 3);
+        // Suffix significance: live version stays separate.
+        make_audio_full(&root.join("c.flac"), "Same Song (Live)", "Mötley Crüe", "Album X", 2);
+        // Duration conflict beyond tolerance: stay separate + review.
+        make_audio_full(&root.join("e.flac"), "Conflict", "Band Y", "Album Z", 2);
+        make_audio_full(&root.join("f.flac"), "Conflict", "Band Y", "Album Z", 20);
+        // Same artist+title, differing album: stay separate + review.
+        make_audio_full(&root.join("g.flac"), "Same Song", "Mötley Crüe", "Album Y", 2);
+
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let roots = vec![RootConfig {
+            path: root.clone(),
+            kind: crate::config::RootKind::Local,
+            watcher: WatcherMode::Off,
+            poll_interval_secs: 300,
+        }];
+        crate::indexer::scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default()).await;
+
+        let active: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM logical_tracks WHERE merged_into_id IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(active.0, 5, "merged cluster + live + album-y + conflict pair");
+
+        let merged_sources: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM file_sources s JOIN logical_tracks t ON t.id = s.track_id \
+             WHERE t.group_key IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(merged_sources.0, 2, "clean cluster merged onto one track");
+
+        let reviews: Vec<(String,)> =
+            sqlx::query_as("SELECT reason FROM dedupe_review WHERE status = 'open'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let reasons: Vec<String> = reviews.into_iter().map(|(r,)| r).collect();
+        assert!(reasons.contains(&"duration_conflict".to_string()), "{reasons:?}");
+        assert!(reasons.contains(&"conflicting_groups".to_string()), "{reasons:?}");
+
+        // Source removal preserves the merged logical track (other source remains).
+        let merged_track: (String,) = sqlx::query_as(
+            "SELECT id FROM logical_tracks WHERE group_key IS NOT NULL AND merged_into_id IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        fs::remove_file(root.join("a.flac")).unwrap();
+        crate::indexer::scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default()).await;
+        let remaining: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM file_sources WHERE track_id = ? AND unavailable_at IS NULL",
+        )
+        .bind(&merged_track.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining.0, 1, "track survives via remaining source");
+        let track_alive: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM logical_tracks WHERE id = ? AND merged_into_id IS NULL",
+        )
+        .bind(&merged_track.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(track_alive.0, 1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn fixture_scan_stores_metadata_durations_fingerprints() {
+        let dir = std::env::temp_dir().join(format!("locast-scan-{}", Uuid::new_v4()));
+        let root_a = dir.join("a");
+        let root_b = dir.join("b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        make_audio(&root_a.join("one.flac"), "First Track", "Artist One");
+        make_audio(&root_b.join("two.flac"), "Second Track", "Artist Two");
+        fs::write(root_a.join("broken.flac"), b"definitely not audio").unwrap();
+
+        let pool = crate::db::connect(
+            dir.join("scan.db")
+                .to_str()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let roots = vec![
+            RootConfig {
+                path: root_a.clone(),
+                kind: crate::config::RootKind::Local,
+                watcher: WatcherMode::Off,
+                poll_interval_secs: 300,
+            },
+            RootConfig {
+                path: root_b.clone(),
+                kind: crate::config::RootKind::Local,
+                watcher: WatcherMode::Off,
+                poll_interval_secs: 300,
+            },
+        ];
+        let reports = scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default()).await;
+        let total_added: usize = reports.iter().map(|r| r.added).sum();
+        let total_skipped: usize = reports.iter().map(|r| r.skipped).sum();
+        assert_eq!(total_added, 2, "two good files across two roots");
+        assert_eq!(total_skipped, 1, "broken file skipped");
+
+        let rows: Vec<(String, String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT s.rel_path, t.title, s.duration_ms, s.fingerprint FROM file_sources s \
+             JOIN logical_tracks t ON t.id = s.track_id ORDER BY s.rel_path",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].0.contains("one.flac"));
+        assert_eq!(rows[0].1, "First Track");
+        assert!((1900..=2100).contains(&rows[0].2), "probed duration ~2s");
+        assert!(rows[0].3.as_ref().map(|f| f.len() == 64).unwrap_or(false));
+        assert_eq!(rows[1].1, "Second Track");
+
+        // Second scan: unchanged (no fingerprint recompute, no updates).
+        let reports2 = scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default()).await;
+        let added2: usize = reports2.iter().map(|r| r.added).sum();
+        let updated2: usize = reports2.iter().map(|r| r.updated).sum();
+        let unchanged2: usize = reports2.iter().map(|r| r.unchanged).sum();
+        assert_eq!((added2, updated2), (0, 0));
+        assert_eq!(unchanged2, 2);
+
+        // Fingerprint layers: for a >1MB file, sampled (head+tail+size)
+        // differs from full (whole+size); both are 64-hex digests.
+        let big = dir.join("big.bin");
+        fs::write(&big, vec![7u8; 3_000_000]).unwrap();
+        let sampled = sampled_fingerprint(&big).unwrap();
+        let full = full_fingerprint(&big).unwrap();
+        assert_eq!(sampled.len(), 64);
+        assert_eq!(full.len(), 64);
+        assert_ne!(sampled, full);
+        // Small files: sampled head+size equals full whole+size by design.
+        let small_sampled = sampled_fingerprint(&root_a.join("one.flac")).unwrap();
+        let small_full = full_fingerprint(&root_a.join("one.flac")).unwrap();
+        assert_eq!(small_sampled, small_full);
+    }
+
+    /// Untagged 2s sine-wave flac (no metadata at all).
+    fn write_untagged(path: &Path) {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-y", "-f", "lavfi",
+                "-i", "sine=frequency=440:duration=2",
+                path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[tokio::test]
+    async fn untagged_files_derive_metadata_from_directory_structure() {
+        // Change: metadata-completion — the indexer fills empty fields
+        // from the library path + filename; tags always win (design
+        // Decisions 3–5). Shapes mirror the real /Volumes/music tree.
+        let dir = std::env::temp_dir().join(format!("locast-derive-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        let a = root.join("Mötörhead (mp3)/01 - Studio albums/1992 - March Or Die [ESCA-5641]");
+        let b = root.join("Iron Maiden/X");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        write_untagged(&a.join("11. March Or Die.flac"));
+        // Partial tags: title+artist present, album empty.
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-y", "-f", "lavfi",
+                "-i", "sine=frequency=550:duration=2",
+                "-metadata", "title=Partial Title",
+                "-metadata", "artist=Partial Artist",
+                b.join("01. Partial.flac").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg = RootConfig {
+            path: root.clone(),
+            kind: crate::config::RootKind::Local,
+            watcher: WatcherMode::Off,
+            poll_interval_secs: 300,
+        };
+        let report = scan_root(&pool, &cfg).await;
+        assert_eq!(report.added, 2);
+
+        let rows: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT artist, album, title FROM logical_tracks ORDER BY title",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        // Fully untagged: everything derived from dirs + filename.
+        assert_eq!(
+            rows[0],
+            (
+                Some("Mötörhead".to_string()),
+                Some("March Or Die".to_string()),
+                Some("March Or Die".to_string())
+            ),
+            "untagged file derives artist/album/title from its path"
+        );
+        // Tagged fields win; only the empty album is derived.
+        assert_eq!(
+            rows[1],
+            (
+                Some("Partial Artist".to_string()),
+                Some("X".to_string()),
+                Some("Partial Title".to_string())
+            ),
+            "tags beat derivation; empty fields still derive"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn rescan_heals_incomplete_rows_and_preserves_manual_edits() {
+        // Design Decision 5: the re-probe trigger covers all three
+        // display fields, and stored values are never overwritten.
+        let dir = std::env::temp_dir().join(format!("locast-heal-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        let album_dir = root.join("Stone Sour - Discography/Albums/2013 - House Of Fear");
+        fs::create_dir_all(&album_dir).unwrap();
+        write_untagged(&album_dir.join("05. Hesitate.flac"));
+
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg = RootConfig {
+            path: root.clone(),
+            kind: crate::config::RootKind::Local,
+            watcher: WatcherMode::Off,
+            poll_interval_secs: 300,
+        };
+        let r1 = scan_root(&pool, &cfg).await;
+        assert_eq!(r1.added, 1);
+        let id: (String,) = sqlx::query_as("SELECT id FROM logical_tracks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let fields = || async {
+            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+                "SELECT artist, album, title FROM logical_tracks WHERE id = ?",
+            )
+            .bind(&id.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(
+            fields().await,
+            (
+                Some("Stone Sour".to_string()),
+                Some("House Of Fear".to_string()),
+                Some("Hesitate".to_string())
+            )
+        );
+
+        // Legacy incomplete row: artist lost → rescan must re-probe + heal.
+        sqlx::query("UPDATE logical_tracks SET artist = NULL WHERE id = ?")
+            .bind(&id.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r2 = scan_root(&pool, &cfg).await;
+        assert_eq!(
+            (r2.updated, r2.added, r2.unchanged),
+            (1, 0, 0),
+            "an empty display field re-probes the row"
+        );
+        assert_eq!(fields().await.0.as_deref(), Some("Stone Sour"), "artist healed");
+
+        // Manual edit (non-empty) survives: fast path, no overwrite.
+        sqlx::query("UPDATE logical_tracks SET artist = 'Hand Fixed' WHERE id = ?")
+            .bind(&id.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r3 = scan_root(&pool, &cfg).await;
+        assert_eq!(
+            (r3.updated, r3.unchanged),
+            (0, 1),
+            "a complete row stays on the unchanged fast path"
+        );
+        assert_eq!(fields().await.0.as_deref(), Some("Hand Fixed"), "manual edit kept");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn untagged_files_get_filename_derived_titles() {
+        // Real-library finding: live bootlegs without tags indexed as
+        // NULL-title tracks and surfaced as "Unknown title" queue rows.
+        let dir = std::env::temp_dir().join(format!("locast-untagged-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        fs::create_dir_all(&root).unwrap();
+        for name in ["07. Zodiac Lung.flac", "bare bootleg.flac"] {
+            let status = Command::new("ffmpeg")
+                .args([
+                    "-v", "error", "-y", "-f", "lavfi",
+                    "-i", "sine=frequency=440:duration=2",
+                    root.join(name).to_str().unwrap(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg = RootConfig {
+            path: root.clone(),
+            kind: crate::config::RootKind::Local,
+            watcher: WatcherMode::Off,
+            poll_interval_secs: 300,
+        };
+        let report = scan_root(&pool, &cfg).await;
+        assert_eq!(report.added, 2);
+
+        let titles: Vec<(Option<String>,)> = sqlx::query_as(
+            "SELECT title FROM logical_tracks ORDER BY title",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let flat: Vec<Option<String>> = titles.into_iter().map(|(t,)| t).collect();
+        assert_eq!(
+            flat,
+            vec![Some("Zodiac Lung".to_string()), Some("bare bootleg".to_string())],
+            "titles must fall back to the filename stem, never NULL"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn concurrent_scans_of_one_root_serialize_without_races() {
+        // Real-library finding: a poll-triggered scan overlapping the
+        // startup scan raced the check-then-insert (UNIQUE-constraint
+        // skips + orphaned source-less tracks). SCAN_GUARD serializes;
+        // two concurrent scan_root calls must produce a consistent
+        // catalog with zero skips and no orphan rows.
+        let dir = std::env::temp_dir().join(format!("locast-scanrace-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..6 {
+            make_audio(&root.join(format!("t{i}.flac")), &format!("T{i}"), &format!("A{i}"));
+        }
+
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg = RootConfig {
+            path: root.clone(),
+            kind: crate::config::RootKind::Local,
+            watcher: WatcherMode::Off,
+            poll_interval_secs: 300,
+        };
+
+        let (ra, rb) = tokio::join!(scan_root(&pool, &cfg), scan_root(&pool, &cfg));
+        assert_eq!(ra.skipped + rb.skipped, 0, "no UNIQUE-constraint skips");
+        assert_eq!(ra.added + rb.added, 6, "every file added exactly once");
+
+        let (sources, orphans): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM file_sources), \
+             (SELECT COUNT(*) FROM logical_tracks t \
+              WHERE NOT EXISTS (SELECT 1 FROM file_sources f WHERE f.track_id = t.id))",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(sources, 6);
+        assert_eq!(orphans, 0, "no orphaned source-less tracks");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn scan_reflects_add_change_remove() {
+        let dir = std::env::temp_dir().join(format!("locast-scan2-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        fs::create_dir_all(&root).unwrap();
+        make_audio(&root.join("one.flac"), "One", "A");
+
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg = RootConfig {
+            path: root.clone(),
+            kind: crate::config::RootKind::Local,
+            watcher: WatcherMode::Off,
+            poll_interval_secs: 300,
+        };
+
+        let r1 = scan_root(&pool, &cfg).await;
+        assert_eq!(r1.added, 1);
+
+        // Add.
+        make_audio(&root.join("two.flac"), "Two", "B");
+        let r2 = scan_root(&pool, &cfg).await;
+        assert_eq!(r2.added, 1);
+        assert_eq!(r2.unchanged, 1);
+
+        // Change: re-encode one.flac longer (size+mtime change, still probeable).
+        Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=880:duration=3",
+                root.join("one.flac").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        let r3 = scan_root(&pool, &cfg).await;
+        assert_eq!(r3.updated, 1, "changed file updated");
+        assert_eq!(r3.unchanged, 1);
+
+        // Remove: source marked unavailable, row kept.
+        fs::remove_file(root.join("two.flac")).unwrap();
+        scan_root(&pool, &cfg).await;
+        let rows: Vec<(Option<i64>,)> = sqlx::query_as(
+            "SELECT unavailable_at FROM file_sources WHERE rel_path = 'two.flac'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].0.is_some(), "removed source marked unavailable");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn scheduler_watcher_and_poll_detect_changes() {
+        let dir = std::env::temp_dir().join(format!("locast-scan3-{}", Uuid::new_v4()));
+        let native = dir.join("n");
+        let poll = dir.join("p");
+        fs::create_dir_all(&native).unwrap();
+        fs::create_dir_all(&poll).unwrap();
+
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let roots = vec![
+            RootConfig {
+                path: native.clone(),
+                kind: crate::config::RootKind::Local,
+                watcher: WatcherMode::Native,
+                poll_interval_secs: 300,
+            },
+            RootConfig {
+                path: poll.clone(),
+                kind: crate::config::RootKind::Nas,
+                watcher: WatcherMode::Poll,
+                poll_interval_secs: 1,
+            },
+        ];
+        let shutdown = Arc::new(AtomicBool::new(false));
+        spawn_rescan_scheduler(
+            pool.clone(),
+            roots,
+            3600,
+            shutdown.clone(),
+            crate::config::EnrichmentConfig::default(),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+
+        make_audio(&native.join("w.flac"), "W", "W");
+        make_audio(&poll.join("p.flac"), "P", "P");
+
+        let found = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let count: (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM file_sources WHERE unavailable_at IS NULL",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if count.0 >= 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .is_ok();
+        shutdown.store(true, Ordering::Relaxed);
+        assert!(found, "watcher/poll rescans should pick up added files");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
