@@ -1,0 +1,80 @@
+<div id="review-list">
+  {% if has_message %}
+  <p class="message">{{ message }}</p>
+  {% endif %}
+  {% if reviews.is_empty() %}
+  <p class="empty">No open ambiguity reviews — the catalog is unambiguously grouped.</p>
+  {% endif %}
+  {% for review in reviews %}
+  <section class="review-card" id="review-{{ review.id }}">
+    <header>
+      <h2>{{ review.reason }}</h2>
+      <span class="meta">opened {{ review.created }}</span>
+    </header>
+    <p class="suggested">Suggested groups: {{ review.suggested }}</p>
+    {% for track in review.tracks %}
+    <article class="track-card" id="track-{{ track.id }}">
+      <h3>{{ track.artist }} — {{ track.title }}</h3>
+      <dl class="meta-grid">
+        <div><dt>Album</dt><dd>{{ track.album }}</dd></div>
+        <div><dt>Genre</dt><dd>{{ track.genre }}</dd></div>
+        <div><dt>Year</dt><dd>{{ track.year }}</dd></div>
+        <div><dt>MBIDs</dt><dd class="mbids">{{ track.mbids }}</dd></div>
+        <div><dt>Dedupe state</dt><dd>{{ track.state }}</dd></div>
+        <div><dt>Track id</dt><dd><code>{{ track.id }}</code></dd></div>
+      </dl>
+      {% if track.has_sources %}
+      <table class="sources">
+        <tr><th>Location</th><th>Format</th><th>Bitrate</th><th>Duration</th><th>Size</th><th>Added</th><th></th></tr>
+        {% for source in track.sources %}
+        <tr class="{% if source.unavailable %}unavailable{% endif %}">
+          <td>{{ source.location }}</td>
+          <td>{{ source.format }}</td>
+          <td>{{ source.bitrate }}</td>
+          <td>{{ source.duration }}</td>
+          <td>{{ source.size }}</td>
+          <td>{{ source.added }}</td>
+          <td>
+            {% if source.preferred %}<span class="preferred">preferred</span>{% endif %}
+            {% if source.unavailable %}<span class="flag">unavailable</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </table>
+      {% endif %}
+      <div class="actions">
+        {% if !track.donors.is_empty() %}
+        <form class="action" hx-post="/api/admin/dedupe/merge" hx-target="#review-list" hx-swap="outerHTML">
+          <input type="hidden" name="targetTrackId" value="{{ track.id }}">
+          {% for donor in track.donors %}
+          <input type="hidden" name="donorTrackId" value="{{ donor }}">
+          {% endfor %}
+          <button type="submit">merge others into this</button>
+        </form>
+        {% endif %}
+        <form class="action" hx-post="/api/admin/dedupe/override" hx-target="#review-list" hx-swap="outerHTML">
+          <input type="hidden" name="trackId" value="{{ track.id }}">
+          <input type="hidden" name="state" value="never_auto_group">
+          <button type="submit">never auto-group</button>
+        </form>
+        {% if track.has_sources %}
+        <form class="action split" hx-post="/api/admin/dedupe/split" hx-target="#review-list" hx-swap="outerHTML">
+          <input type="hidden" name="trackId" value="{{ track.id }}">
+          <fieldset>
+            <legend>Split: move selected sources into a new track</legend>
+            {% for source in track.sources %}
+            <label><input type="checkbox" name="sourceIds" value="{{ source.id }}"> {{ source.location }}</label>
+            {% endfor %}
+          </fieldset>
+          <input type="text" name="artist" placeholder="artist (blank = keep)">
+          <input type="text" name="album" placeholder="album (blank = keep)">
+          <input type="text" name="title" placeholder="title (blank = keep)">
+          <button type="submit">split selected into new track</button>
+        </form>
+        {% endif %}
+      </div>
+    </article>
+    {% endfor %}
+  </section>
+  {% endfor %}
+</div>

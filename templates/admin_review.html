@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Locast admin — dedupe review</title>
+  <link rel="stylesheet" href="/static/admin.css">
+  <script src="/static/htmx.min.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Locast admin</h1>
+    <nav>
+      <a href="/admin">Dedupe review</a> ·
+      <a href="/admin/catalog">Catalog</a> ·
+      <a href="/admin/metadata">Bad metadata</a>
+    </nav>
+    {{ list_fragment|safe }}
+    <footer>
+      <p class="hint">Manual decisions persist across rescans: merges tombstone the old track id,
+      splits keep both groups separate, and never-auto-group excludes a track from automatic
+      grouping. Account management stays CLI-only (design.md Decision 10).</p>
+      <p class="hint">Until the passkey/three-factor login ships (task 3.2), create a session with
+      <code>locast session create &lt;login&gt;</code> and set the <code>locast_session</code>
+      cookie (DevTools → Application → Cookies, or <code>document.cookie</code> locally).</p>
+    </footer>
+  </main>
+</body>
+</html>

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Locast admin — {{ title_display }}</title>
+  <link rel="stylesheet" href="/static/admin.css">
+</head>
+<body>
+  <main>
+    <h1>{{ title_display }}</h1>
+    <nav>
+      <a href="/admin">Dedupe review</a> ·
+      <a href="/admin/catalog">Catalog</a> ·
+      <a href="/admin/metadata">Bad metadata</a>
+    </nav>
+    {% if has_merged_into %}
+    <p class="message">This track was merged into <code>{{ merged_into }}</code>
+    (tombstoned; all references were remapped).</p>
+    {% endif %}
+    <dl class="meta-grid">
+      <div><dt>Artist</dt><dd>{{ artist }}</dd></div>
+      <div><dt>Album</dt><dd>{{ album }}</dd></div>
+      <div><dt>Title</dt><dd>{{ title }}</dd></div>
+      <div><dt>Genre</dt><dd>{{ genre }}</dd></div>
+      <div><dt>Year</dt><dd>{{ year }}</dd></div>
+      <div><dt>Dedupe state</dt><dd>{{ state }}</dd></div>
+      <div><dt>Track id</dt><dd><code>{{ track_id }}</code></dd></div>
+      <div><dt>MBIDs</dt><dd class="mbids">{{ mbids }}</dd></div>
+    </dl>
+    <h2>File sources</h2>
+    <table class="sources">
+      <tr>
+        <th>Location</th><th>Format</th><th>Encoding</th><th>Bitrate</th>
+        <th>Duration</th><th>Size</th><th>Added</th><th></th>
+      </tr>
+      {% for source in sources %}
+      <tr class="{% if source.unavailable %}unavailable{% endif %}">
+        <td>{{ source.location }}</td>
+        <td>{{ source.format }}</td>
+        <td>{{ source.encoding }}</td>
+        <td>{{ source.bitrate }}</td>
+        <td>{{ source.duration }}</td>
+        <td>{{ source.size }}</td>
+        <td>{{ source.added }}</td>
+        <td>{% if source.unavailable %}<span class="flag">unavailable</span>{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </table>
+  </main>
+</body>
+</html>

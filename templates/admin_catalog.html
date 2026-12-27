@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Locast admin — catalog</title>
+  <link rel="stylesheet" href="/static/admin.css">
+</head>
+<body>
+  <main>
+    <h1>Locast admin — catalog</h1>
+    <nav>
+      <a href="/admin">Dedupe review</a> ·
+      <a href="/admin/catalog">Catalog</a> ·
+      <a href="/admin/metadata">Bad metadata</a>
+    </nav>
+    <form method="get" action="/admin/catalog" class="search">
+      <input type="search" name="q" value="{{ query }}" placeholder="artist / album / title">
+      <button type="submit">search</button>
+    </form>
+    <p class="meta">{{ page_label }}</p>
+    <table class="catalog">
+      <tr>
+        <th>Artist</th><th>Album</th><th>Title</th><th>Genre</th>
+        <th>Year</th><th>Sources</th><th>State</th><th>MBIDs</th>
+      </tr>
+      {% for track in tracks %}
+      <tr>
+        <td><a href="/admin/catalog/{{ track.id }}">{{ track.artist }}</a></td>
+        <td>{{ track.album }}</td>
+        <td>{{ track.title }}</td>
+        <td>{{ track.genre }}</td>
+        <td>{{ track.year }}</td>
+        <td>{{ track.sources }}</td>
+        <td>{{ track.state }}</td>
+        <td class="mbids">{{ track.mbids }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    <nav class="pager">
+      {% if has_prev %}<a href="/admin/catalog?offset={{ prev_offset }}{{ query_suffix }}">« prev</a>{% endif %}
+      {% if has_next %}<a href="/admin/catalog?offset={{ next_offset }}{{ query_suffix }}">next »</a>{% endif %}
+    </nav>
+  </main>
+</body>
+</html>

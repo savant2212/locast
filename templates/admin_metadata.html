@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Locast admin — bad metadata</title>
+  <link rel="stylesheet" href="/static/admin.css">
+  <style>
+    .edit-form input { width: 7em; margin-right: 0.25em; }
+    .edit-form input[name="title"] { width: 10em; }
+    td .preview-btn { cursor: pointer; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Locast admin — bad metadata</h1>
+    <nav>
+      <a href="/admin">Dedupe review</a> ·
+      <a href="/admin/catalog">Catalog</a> ·
+      <a href="/admin/metadata">Bad metadata</a>
+    </nav>
+    <p class="meta">{{ page_label }}</p>
+    <p class="hint">Tracks still missing artist/album/title after path &amp; filename derivation.
+      Listen to identify, then edit — saved values survive rescans and are never overwritten by
+      tags or derivation. Empty values are rejected: edits set fields, they never clear them.</p>
+    <table class="catalog">
+      <tr>
+        <th>Artist</th><th>Album</th><th>Title</th><th>Missing</th>
+        <th>Source</th><th>Len</th><th>Preview</th><th>Fix</th>
+      </tr>
+      {% for row in rows %}
+      <tr>
+        <td>{{ row.artist }}</td>
+        <td>{{ row.album }}</td>
+        <td>{{ row.title }}</td>
+        <td>{{ row.missing }}</td>
+        <td class="mbids">{{ row.source }}</td>
+        <td>{{ row.duration }}</td>
+        <td>
+          <audio preload="none" src="/api/stream/{{ row.id }}?quality=64"></audio>
+          <button type="button" class="preview-btn" aria-label="preview">▶</button>
+        </td>
+        <td>
+          <form class="edit-form" data-track="{{ row.id }}">
+            <input name="artist" value="{{ row.artist_raw }}" placeholder="artist">
+            <input name="album" value="{{ row.album_raw }}" placeholder="album">
+            <input name="title" value="{{ row.title_raw }}" placeholder="title">
+            <input name="genre" value="{{ row.genre_raw }}" placeholder="genre">
+            <input name="year" value="{{ row.year_raw }}" placeholder="year">
+            <button type="submit">save</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </table>
+    <nav class="pager">
+      {% if has_prev %}<a href="/admin/metadata?offset={{ prev_offset }}">« prev</a>{% endif %}
+      {% if has_next %}<a href="/admin/metadata?offset={{ next_offset }}">next »</a>{% endif %}
+    </nav>
+    <script>
+      // Preview: one track at a time; nothing is transcoded or cached
+      // until the button is pressed (preload="none"). The stream endpoint
+      // authenticates with the admin session cookie and delivery never
+      // records play history, feedback, or queue state.
+      document.querySelectorAll(".preview-btn").forEach(function (btn) {
+        var audio = btn.parentElement.querySelector("audio");
+        audio.addEventListener("playing", function () { btn.textContent = "⏸"; });
+        ["pause", "ended"].forEach(function (ev) {
+          audio.addEventListener(ev, function () { btn.textContent = "▶"; });
+        });
+        btn.addEventListener("click", function () {
+          document.querySelectorAll("audio").forEach(function (a) {
+            if (a !== audio) { a.pause(); }
+          });
+          if (audio.paused) { audio.play(); } else { audio.pause(); }
+        });
+      });
+      // Edit forms → JSON POST with only the changed, non-empty fields;
+      // reload on success so completed tracks leave the list.
+      document.querySelectorAll(".edit-form").forEach(function (form) {
+        form.addEventListener("submit", function (ev) {
+          ev.preventDefault();
+          var body = {};
+          ["artist", "album", "title", "genre"].forEach(function (k) {
+            var el = form.elements[k];
+            var v = el.value.trim();
+            if (v !== "" && v !== el.defaultValue.trim()) { body[k] = v; }
+          });
+          var y = form.elements.year;
+          var yv = y.value.trim();
+          if (yv !== "" && yv !== y.defaultValue.trim()) {
+            var n = Number(yv);
+            if (!Number.isFinite(n)) { alert("year must be a number"); return; }
+            body.year = n;
+          }
+          if (Object.keys(body).length === 0) { return; }
+          fetch("/api/admin/metadata/" + encodeURIComponent(form.dataset.track), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }).then(function (r) {
+            if (!r.ok) {
+              return r.text().then(function (m) {
+                throw new Error(m || ("HTTP " + r.status));
+              });
+            }
+            location.reload();
+          }).catch(function (e) { alert("edit failed: " + e.message); });
+        });
+      });
+    </script>
+  </main>
+</body>
+</html>
