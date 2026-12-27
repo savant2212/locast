@@ -1,0 +1,696 @@
+//! Per-user queue materialization/refill and the pinned queue/advance
+//! endpoints (design.md Decisions 6 + 14).
+//!
+//! One **shared server-owned per-user queue**: `queue_depth` upcoming tracks
+//! plus a now-playing row (`queue_items.state`: playing/upcoming/done; done
+//! rows are transient — playback history lives in `play_history`). Refill
+//! runs on consume (advance) and skip; feedback that changes upcoming
+//! entries (dislike, skip) keeps the head stable, evicts the affected
+//! entries, and recomputes only the tail (limits prefetch waste).
+//!
+//! Picks come from the pure [`crate::sequencer::FeedbackRadioStrategy`]:
+//! the service loads the raw inputs (scoped via `repo`), selects, appends
+//! each pick to the append-only `selection_events` log (pick-based windows
+//! read that log), and materializes queue rows. The RNG seed is
+//! [`selection_seed`](crate::sequencer::selection_seed)(user, sequence) —
+//! per user + selection sequence.
+//!
+//! `POST /api/me/queue/advance` is idempotent per now-playing track: the
+//! playing→done transition is a single atomic guarded UPDATE, so a stale
+//! advance (old track id — e.g. from a second device that lagged) is
+//! rejected with `409` and the client refetches the queue. A successful
+//! advance records the completed play (client event UUID as the play id,
+//! client timestamp) and refills the tail.
+//!
+//! Responses are `no-store` (Decision 9).
+
+use axum::extract::State;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use sqlx::SqlitePool;
+
+use crate::config::SequencerConfig;
+use crate::repo::{self, PlayRecord};
+use crate::sequencer::{
+    self, FeedbackRadioStrategy, SelectionContext, UserEvents,
+};
+use crate::session::AuthUser;
+
+/// Selections fetched for the strategy's pick-based windows (share cap
+/// window 50, adaptation windows, streak counters).
+const SELECTION_LOG_FETCH: i64 = 128;
+
+fn no_store(mut res: Response) -> Response {
+    res.headers_mut()
+        .insert(CACHE_CONTROL, "no-store".parse().unwrap());
+    res
+}
+
+fn error(status: StatusCode, message: &str) -> Response {
+    no_store((status, Json(serde_json::json!({ "error": message }))).into_response())
+}
+
+// ------------------------------------------------------------- materialize
+
+/// Materialize/refill the acting user's queue up to `queue_depth` upcoming
+/// tracks. Returns the number of picks appended. Idempotent: a full queue
+/// appends nothing.
+async fn refill(
+    pool: &SqlitePool,
+    user_id: &str,
+    cfg: &SequencerConfig,
+) -> anyhow::Result<usize> {
+    let existing = repo::get_queue(pool, user_id).await?;
+    let upcoming = existing.iter().filter(|i| i.state == "upcoming").count() as i64;
+    // Target: queue_depth upcoming tracks plus a now-playing row (the
+    // playing slot is an extra pick when the queue is empty).
+    let has_playing = existing.iter().any(|i| i.state == "playing");
+    let need = (cfg.queue_depth as i64 - upcoming).max(0) as usize
+        + if has_playing { 0 } else { 1 };
+    if need == 0 {
+        return Ok(0);
+    }
+    let catalog = sequencer::load_catalog(pool).await?;
+    if catalog.is_empty() {
+        return Ok(0);
+    }
+    // Tail recompute excludes tracks already in the queue (they stay put —
+    // head stable; a re-selection could only duplicate an entry).
+    let queued: std::collections::BTreeSet<String> =
+        existing.iter().map(|i| i.track_id.clone()).collect();
+    let catalog: Vec<sequencer::CatalogTrack> = catalog
+        .into_iter()
+        .filter(|t| !queued.contains(&t.id))
+        .collect();
+    if catalog.is_empty() {
+        return Ok(0);
+    }
+    let feedback = repo::feedback_events(pool, user_id, None).await?;
+    // Plays matter for signals (completed) and the recent-repeat side.
+    let plays = repo::play_outcomes(pool, user_id, 0).await?;
+    let selections = repo::recent_selections(pool, user_id, SELECTION_LOG_FETCH).await?;
+    // Taste-only imported listens (Decision 13): genre-level positives
+    // from cached metadata — a pure DB read.
+    let taste_genres =
+        crate::imports::load_taste_genre_weights(
+            pool, user_id, &cfg, crate::auth::now_ms_public(),
+        )
+        .await
+        .unwrap_or_default();
+    let events = UserEvents {
+        feedback: &feedback,
+        plays: &plays,
+        selections: &selections,
+        taste_genres: &taste_genres,
+    };
+    // Seed: per user + selection sequence (the log length at selection
+    // time; appends below extend it).
+    let sequence = selections.last().map(|s| s.seq).unwrap_or(0);
+    // Cached similar-artist hints (Decision 12): a pure DB read — the
+    // sequencing path never calls external APIs.
+    let similar = sequencer::load_similar_artists(pool).await.ok();
+    let ctx = SelectionContext {
+        now_ms: crate::auth::now_ms_public(),
+        count: need,
+        seed: sequencer::selection_seed(user_id, sequence),
+        similar: similar.as_ref(),
+    };
+    let strategy = FeedbackRadioStrategy::new(cfg.clone());
+    let picks = strategy.select(&catalog, &events, &ctx)?;
+
+    let mut position = repo::max_queue_position(pool, user_id).await?;
+    let mut appended = 0;
+    for (i, pick) in picks.iter().enumerate() {
+        // Pick-based windows read the selection log: every materialized
+        // pick is logged (Decision 6 "window basis").
+        repo::append_selection(pool, user_id, &pick.track_id, &pick.pick_reason).await?;
+        let state = if i == 0 && repo::playing_item(pool, user_id).await?.is_none() {
+            "playing"
+        } else {
+            "upcoming"
+        };
+        position += 1;
+        repo::insert_queue_item(pool, user_id, &pick.track_id, position, state, &pick.pick_reason)
+            .await?;
+        appended += 1;
+    }
+    Ok(appended)
+}
+
+/// Ensure the queue exists and the now-playing invariant holds: an empty
+/// queue materializes a playable default (cold start: the strategy's
+/// cold-start path needs no feedback); a queue with upcoming rows but no
+/// playing row promotes the next one.
+async fn ensure_queue(pool: &SqlitePool, user_id: &str, cfg: &SequencerConfig) -> anyhow::Result<()> {
+    let items = repo::get_queue(pool, user_id).await?;
+    if items.is_empty() {
+        refill(pool, user_id, cfg).await?;
+        return Ok(());
+    }
+    if !items.iter().any(|i| i.state == "playing")
+        && items.iter().any(|i| i.state == "upcoming")
+    {
+        repo::promote_next_playing(pool, user_id).await?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- handlers
+
+/// `GET /api/me/queue` — now playing + upcoming with `pickReason` sets and
+/// the chosen quality (Decision 14 pinned payload).
+pub async fn get_queue_handler(
+    State(state): State<crate::AppState>,
+    user: AuthUser,
+) -> Response {
+    let cfg = state.config.sequencer.clone();
+    if let Err(e) = ensure_queue(&state.pool, &user.0.id, &cfg).await {
+        tracing::error!(error = %e, "queue ensure failed");
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "queue unavailable");
+    }
+    let items = match repo::get_queue(&state.pool, &user.0.id).await {
+        Ok(items) => items,
+        Err(e) => {
+            tracing::error!(error = %e, "queue read failed");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "queue unavailable");
+        }
+    };
+    let quality = state.config.quality.default_level;
+    let now_playing = items.iter().find(|i| i.state == "playing");
+    let upcoming: Vec<serde_json::Value> = items
+        .iter()
+        .filter(|i| i.state == "upcoming")
+        .map(|i| {
+            serde_json::json!({
+                "trackId": i.track_id,
+                "pickReason": i.pick_reason,
+                "quality": quality,
+            })
+        })
+        .collect();
+    no_store(
+        Json(serde_json::json!({
+            "nowPlaying": now_playing
+                .map(|i| serde_json::json!({ "trackId": i.track_id })),
+            "upcoming": upcoming,
+            "queueDepth": upcoming.len(),
+        }))
+        .into_response(),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvanceBody {
+    event_id: String,
+    client_timestamp: i64,
+    track_id: String,
+}
+
+/// `POST /api/me/queue/advance` — natural completion of the now-playing
+/// track. `{ eventId, clientTimestamp, trackId }`; `trackId` must equal the
+/// current now-playing track (stale advance → `409`, client refetches).
+pub async fn advance_handler(
+    State(state): State<crate::AppState>,
+    user: AuthUser,
+    Json(body): Json<AdvanceBody>,
+) -> Response {
+    if uuid::Uuid::parse_str(&body.event_id).is_err() {
+        return error(StatusCode::BAD_REQUEST, "eventId must be a UUID");
+    }
+    let cfg = state.config.sequencer.clone();
+    match advance(&state.pool, &user.0.id, &body, &cfg).await {
+        Ok(now_playing) => no_store(
+            Json(serde_json::json!({
+                "ok": true,
+                "nowPlaying": now_playing
+                    .map(|t| serde_json::json!({ "trackId": t })),
+            }))
+            .into_response(),
+        ),
+        Err(AdvanceError::Stale) => error(
+            StatusCode::CONFLICT,
+            "stale advance: trackId is not the current now-playing track; refetch the queue",
+        ),
+        Err(AdvanceError::Internal(e)) => {
+            tracing::error!(error = %e, "queue advance failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "advance failed")
+        }
+    }
+}
+
+enum AdvanceError {
+    Stale,
+    Internal(anyhow::Error),
+}
+
+impl From<anyhow::Error> for AdvanceError {
+    fn from(e: anyhow::Error) -> Self {
+        AdvanceError::Internal(e)
+    }
+}
+
+impl From<sqlx::Error> for AdvanceError {
+    fn from(e: sqlx::Error) -> Self {
+        AdvanceError::Internal(e.into())
+    }
+}
+
+/// Atomic advance: guarded playing→done transition (stale → `Stale`), done
+/// rows dropped, next upcoming promoted, completed play recorded (client
+/// event UUID as the play id), tail refilled.
+async fn advance(
+    pool: &SqlitePool,
+    user_id: &str,
+    body: &AdvanceBody,
+    cfg: &SequencerConfig,
+) -> Result<Option<String>, AdvanceError> {
+    // Canonical duration for the completed-play record (null when the
+    // track is unknown/unprobed).
+    let duration: Option<(Option<i64>,)> = sqlx::query_as(
+        "SELECT (SELECT MAX(duration_ms) FROM file_sources WHERE track_id = ?)",
+    )
+    .bind(&body.track_id)
+    .fetch_optional(pool)
+    .await?;
+    let duration_ms = duration.and_then(|(d,)| d).filter(|d| *d > 0);
+
+    let now_playing;
+    {
+        let mut tx = pool.begin().await?;
+        if !repo::advance_playing(&mut *tx, user_id, &body.track_id).await? {
+            // Stale: not the current now-playing track (a second device
+            // cannot double-advance — Decision 14).
+            return Err(AdvanceError::Stale);
+        }
+        repo::delete_done_items(&mut *tx, user_id).await?;
+        repo::promote_next_playing(&mut *tx, user_id).await?;
+        let promoted = repo::playing_item_with(&mut *tx, user_id).await?;
+        // The completed playback outcome (native play; the client event
+        // UUID dedupes a replayed advance).
+        repo::record_play(
+            &mut *tx,
+            user_id,
+            &PlayRecord {
+                track_id: body.track_id.clone(),
+                kind: "completed",
+                position_ms: None,
+                duration_ms,
+                event_ts: body.client_timestamp,
+                source: "client",
+                import_job_id: None,
+                id: Some(body.event_id.clone()),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        now_playing = promoted.map(|i| i.track_id);
+    }
+    // Refill the tail back to queue_depth (consume triggers refill).
+    refill(pool, user_id, cfg).await?;
+    Ok(now_playing)
+}
+
+// ------------------------------------------------------- feedback hooks
+//
+// Feedback that changes upcoming entries keeps the head stable, evicts the
+// affected entries, and recomputes only the tail (Decision 6). These hooks
+// are idempotent, so replayed (deduped) feedback events may call them
+// again safely.
+
+/// Skip: evict the track from the queue (playing or upcoming), repair the
+/// now-playing invariant, and refill (skip triggers refill).
+pub async fn on_skip(
+    pool: &SqlitePool,
+    user_id: &str,
+    track_id: &str,
+    cfg: &SequencerConfig,
+) -> anyhow::Result<()> {
+    repo::evict_queue_item(pool, user_id, track_id).await?;
+    let items = repo::get_queue(pool, user_id).await?;
+    if !items.iter().any(|i| i.state == "playing")
+        && items.iter().any(|i| i.state == "upcoming")
+    {
+        repo::promote_next_playing(pool, user_id).await?;
+    }
+    refill(pool, user_id, cfg).await?;
+    Ok(())
+}
+
+/// Dislike: hard-excluded from selection; evict it from upcoming (the
+/// now-playing track stays until advanced or skipped) and refill.
+pub async fn on_dislike(
+    pool: &SqlitePool,
+    user_id: &str,
+    track_id: &str,
+    cfg: &SequencerConfig,
+) -> anyhow::Result<()> {
+    if repo::evict_upcoming_item(pool, user_id, track_id).await? {
+        refill(pool, user_id, cfg).await?;
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt as _;
+
+    /// Real clock: the service injects `now_ms_public()` at selection time,
+    /// so test fixtures must live on the same timeline (3-day windows,
+    /// decay, recency).
+    fn now() -> i64 {
+        crate::auth::now_ms_public()
+    }
+
+    struct Ctx {
+        pool: SqlitePool,
+        app: axum::Router,
+    }
+
+    async fn ctx(catalog_tracks: usize) -> Ctx {
+        let dir = std::env::temp_dir().join(format!("locast-q-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::db::connect(dir.join("q.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let config = crate::config::Config::default();
+        let state = crate::AppState {
+            pool: pool.clone(),
+            roots: vec![],
+            config,
+            local_roots: vec![],
+            webauthn: None,
+            auth_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(10_000, 60)),
+            stream_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(10_000, 60)),
+            import_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(10_000, 60)),
+            stream_cache: std::sync::Arc::new(
+                crate::stream::StreamCache::new(&dir.join("cache"), 64 * 1024 * 1024, 2, "opus", "ogg", 600)
+                    .unwrap(),
+            ),
+        };
+        let app = crate::router(state);
+        // A playable catalog: distinct artists, one genre, recent sources.
+        for i in 0..catalog_tracks {
+            sqlx::query(
+                "INSERT INTO logical_tracks (id, artist, album, title, genre, year, \
+                 created_at, updated_at) VALUES (?, ?, ?, ?, 'Rock', 2020, 0, 0)",
+            )
+            .bind(format!("t{i}"))
+            .bind(format!("A{i}"))
+            .bind(format!("Al{i}"))
+            .bind(format!("Ti{i}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO file_sources (id, track_id, root_path, rel_path, format, \
+                 encoding, bitrate, size_bytes, mtime, fingerprint, duration_ms, added_at) \
+                 VALUES (?, ?, '/r', ?, 'flac', 'flac', 0, 1000, 0, NULL, 60000, ?)",
+            )
+            .bind(format!("s{i}"))
+            .bind(format!("t{i}"))
+            .bind(format!("f{i}.flac"))
+            .bind(now() - 5 * 86_400_000)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        Ctx { pool, app }
+    }
+
+    async fn user_cookie(c: &Ctx, login: &str) -> String {
+        let user_id = crate::auth::create_user(&c.pool, login, "user").await.unwrap();
+        crate::session::create_session(&c.pool, &user_id, 30, 5)
+            .await
+            .unwrap()
+    }
+
+    async fn request(
+        c: &Ctx,
+        method: &str,
+        uri: &str,
+        cookie: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(cookie) = cookie {
+            builder = builder.header("cookie", format!("locast_session={cookie}"));
+        }
+        let req = builder
+            .body(Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
+            .unwrap();
+        let res = c.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        (status, value)
+    }
+
+    async fn get_queue(c: &Ctx, cookie: &str) -> serde_json::Value {
+        let (status, value) = request(c, "GET", "/api/me/queue", Some(cookie), None).await;
+        assert_eq!(status, StatusCode::OK, "queue: {value}");
+        value
+    }
+
+    fn now_playing(value: &serde_json::Value) -> String {
+        value["nowPlaying"]["trackId"].as_str().unwrap().to_string()
+    }
+
+    fn upcoming_ids(value: &serde_json::Value) -> Vec<String> {
+        value["upcoming"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["trackId"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    async fn advance(c: &Ctx, cookie: &str, track_id: &str) -> (StatusCode, serde_json::Value) {
+        request(
+            c,
+            "POST",
+            "/api/me/queue/advance",
+            Some(cookie),
+            Some(serde_json::json!({
+                "eventId": uuid::Uuid::new_v4().to_string(),
+                "clientTimestamp": now(),
+                "trackId": track_id,
+            })),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn cold_start_produces_a_playable_queue() {
+        // Fresh user, no feedback/plays/selections: the queue materializes
+        // on first read with a now-playing track + queue_depth upcoming.
+        let c = ctx(20).await;
+        let cookie = user_cookie(&c, "alice").await;
+        let value = get_queue(&c, &cookie).await;
+        assert!(value["nowPlaying"].is_object(), "cold start must play");
+        assert_eq!(value["queueDepth"], 12);
+        assert_eq!(upcoming_ids(&value).len(), 12);
+        // Pinned shape: pickReason sets + chosen quality per entry.
+        let first = &value["upcoming"][0];
+        assert!(first["pickReason"].is_array());
+        assert!(first["quality"].is_number());
+        // The selection log recorded every materialized pick.
+        let user_id: (String,) =
+            sqlx::query_as("SELECT id FROM users WHERE login = 'alice'")
+                .fetch_one(&c.pool)
+                .await
+                .unwrap();
+        let n: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM selection_events WHERE user_id = ?")
+            .bind(&user_id.0)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+        assert_eq!(n.0, 13, "13 picks logged (playing + 12 upcoming)");
+    }
+
+    #[tokio::test]
+    async fn empty_catalog_queue_is_null_not_dangling() {
+        let c = ctx(0).await;
+        let cookie = user_cookie(&c, "alice").await;
+        let value = get_queue(&c, &cookie).await;
+        assert!(value["nowPlaying"].is_null());
+        assert_eq!(value["queueDepth"], 0);
+        assert_eq!(value["upcoming"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn continuous_advance_with_refill() {
+        let c = ctx(20).await;
+        let cookie = user_cookie(&c, "alice").await;
+        let q1 = get_queue(&c, &cookie).await;
+        let first = now_playing(&q1);
+
+        // Advance: completed play recorded, next track promoted, tail
+        // refilled to depth, no duplicate track re-entering the queue.
+        let (status, value) = advance(&c, &cookie, &first).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["ok"], true);
+        let q2 = get_queue(&c, &cookie).await;
+        let second = now_playing(&q2);
+        assert_ne!(second, first);
+        assert_eq!(q2["queueDepth"], 12, "tail refilled");
+
+        // The completed play landed in play_history with the client event.
+        let plays: Vec<(String, String)> = sqlx::query_as(
+            "SELECT kind, id FROM play_history WHERE user_id = (SELECT id FROM users WHERE login = 'alice')",
+        )
+        .fetch_all(&c.pool)
+        .await
+        .unwrap();
+        assert_eq!(plays.len(), 1);
+        assert_eq!(plays[0].0, "completed");
+
+        // Advance again: the queue keeps flowing.
+        let (status, _) = advance(&c, &cookie, &second).await;
+        assert_eq!(status, StatusCode::OK);
+        let q3 = get_queue(&c, &cookie).await;
+        assert_eq!(q3["queueDepth"], 12);
+        let third = now_playing(&q3);
+        assert_ne!(third, second);
+        assert_ne!(third, first);
+    }
+
+    #[tokio::test]
+    async fn stale_and_double_advance_are_rejected() {
+        let c = ctx(20).await;
+        let alice = user_cookie(&c, "alice").await;
+        // Two devices read the same queue.
+        let qa = get_queue(&c, &alice).await;
+        let qb = get_queue(&c, &alice).await;
+        let shared = now_playing(&qa);
+        assert_eq!(shared, now_playing(&qb));
+
+        // Device A advances; device B's (stale) advance is rejected 409.
+        let (status, _) = advance(&c, &alice, &shared).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, value) = advance(&c, &alice, &shared).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert!(value["error"].is_string());
+
+        // An unrelated track id is stale too.
+        let (status, _) = advance(&c, &alice, "t19").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Malformed event id: 400.
+        let (status, _) = request(
+            &c,
+            "POST",
+            "/api/me/queue/advance",
+            Some(&alice),
+            Some(serde_json::json!({
+                "eventId": "not-a-uuid",
+                "clientTimestamp": now(),
+                "trackId": now_playing(&get_queue(&c, &alice).await),
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn queues_are_independent_per_user() {
+        let c = ctx(20).await;
+        let alice = user_cookie(&c, "alice").await;
+        let bob = user_cookie(&c, "bob").await;
+        let qa = get_queue(&c, &alice).await;
+        let qb = get_queue(&c, &bob).await;
+        let alice_playing = now_playing(&qa);
+
+        // Alice advances; Bob's queue is untouched.
+        let (status, _) = advance(&c, &alice, &alice_playing).await;
+        assert_eq!(status, StatusCode::OK);
+        let qb2 = get_queue(&c, &bob).await;
+        assert_eq!(now_playing(&qb2), now_playing(&qb));
+        // Bob can still advance his own now-playing track.
+        let (status, _) = advance(&c, &bob, &now_playing(&qb2)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn skip_advances_the_queue_and_dislike_evicts_upcoming() {
+        let c = ctx(20).await;
+        let cookie = user_cookie(&c, "alice").await;
+        let q1 = get_queue(&c, &cookie).await;
+        let playing = now_playing(&q1);
+        let upcoming = upcoming_ids(&q1);
+
+        // Skip the now-playing track: it leaves the queue, the next
+        // track is promoted, and the tail refills.
+        let (status, _) = request(
+            &c,
+            "POST",
+            "/api/me/feedback",
+            Some(&cookie),
+            Some(serde_json::json!({
+                "eventId": uuid::Uuid::new_v4().to_string(),
+                "clientTimestamp": now(),
+                "trackId": playing,
+                "type": "skip",
+                "listenedPositionMs": 5000,
+                "durationMs": 60000,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let q2 = get_queue(&c, &cookie).await;
+        assert_ne!(now_playing(&q2), playing, "skip must advance");
+        assert!(!upcoming_ids(&q2).contains(&playing), "skipped track evicted");
+        assert_eq!(q2["queueDepth"], 12);
+
+        // Dislike an upcoming track: evicted from upcoming, tail refilled;
+        // the head (now playing) is untouched.
+        let target = upcoming_ids(&q2)[0].clone();
+        let (status, _) = request(
+            &c,
+            "POST",
+            "/api/me/feedback",
+            Some(&cookie),
+            Some(serde_json::json!({
+                "eventId": uuid::Uuid::new_v4().to_string(),
+                "clientTimestamp": now(),
+                "trackId": target,
+                "type": "dislike",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let q3 = get_queue(&c, &cookie).await;
+        assert_eq!(now_playing(&q3), now_playing(&q2), "head stays stable");
+        assert!(!upcoming_ids(&q3).contains(&target), "disliked track evicted");
+        assert_eq!(q3["queueDepth"], 12);
+        let _ = upcoming;
+    }
+
+    #[tokio::test]
+    async fn queue_endpoints_require_auth() {
+        let c = ctx(20).await;
+        let (status, _) = request(&c, "GET", "/api/me/queue", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = request(
+            &c,
+            "POST",
+            "/api/me/queue/advance",
+            None,
+            Some(serde_json::json!({
+                "eventId": uuid::Uuid::new_v4().to_string(),
+                "clientTimestamp": now(),
+                "trackId": "t0",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+}
