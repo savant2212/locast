@@ -1,0 +1,13 @@
+{% if rows.is_empty() %}
+<p class="empty">Queue is empty — advance or skip the current track to draw more picks.</p>
+{% else %}
+<ol class="queue-list">
+  {% for row in rows %}
+  <li class="queue-item">
+    <span class="q-title">{{ row.title }}</span>
+    {% if !row.artist.is_empty() %}<span class="q-artist">{{ row.artist }}</span>{% endif %}
+    {% if !row.pick_reasons.is_empty() %}<span class="q-reasons">{% for reason in row.pick_reasons %}<span class="badge">{{ reason }}</span>{% endfor %}</span>{% endif %}
+  </li>
+  {% endfor %}
+</ol>
+{% endif %}

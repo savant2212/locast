@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Locast — personal radio</title>
+  <meta name="theme-color" content="#101014">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/htmx.min.js" defer></script>
+  <script src="/static/app.js" type="module"></script>
+</head>
+<body>
+  <main>
+    <h1>Locast</h1>
+
+    <!-- Login view (task 6.1 / Decision 8): shown when /api/me is not
+         authenticated. Remembered login enables zero-typing assertions;
+         typed login is the fallback. TS (ts/auth.ts) drives the ceremony. -->
+    <section id="login-view">
+      <p id="login-hint" class="hint"></p>
+      <button id="btn-passkey" type="button">Sign in with passkey</button>
+      <form id="login-form">
+        <label id="login-label" for="login-input">Username</label>
+        <input id="login-input" name="login" autocomplete="username"
+               autocapitalize="none" spellcheck="false"
+               placeholder="username (if not remembered)">
+        <button type="submit">Sign in</button>
+      </form>
+      <p id="login-status" class="status" role="status"></p>
+      <p class="hint">New here? Use the one-time enrollment link from the admin.</p>
+    </section>
+
+    <!-- Player view (task 6.1 / Decision 11): now playing, controls, cache
+         status. Hidden until authenticated; TS (ts/player.ts) wires the
+         queue/feedback/stream APIs and the audio element. -->
+    <section id="player-view" hidden>
+      <header class="player-header">
+        <span id="whoami"></span>
+        <button id="btn-logout" type="button">Log out</button>
+      </header>
+
+      <section id="now-playing" aria-live="polite">
+        <p id="np-title" class="np-title">nothing playing</p>
+        <p id="np-artist" class="np-artist"></p>
+        <p id="np-album" class="np-album"></p>
+        <p id="np-reason" class="badges"></p>
+        <input id="seek" type="range" min="0" max="0" value="0" step="1"
+               aria-label="Seek">
+        <p id="np-time" class="np-time"></p>
+      </section>
+
+      <audio id="audio" preload="metadata"></audio>
+
+      <div class="controls">
+        <button id="btn-play" type="button" disabled>Play</button>
+        <button id="btn-skip" type="button" disabled>Skip</button>
+        <button id="btn-like" type="button" disabled aria-pressed="false">Like</button>
+        <button id="btn-dislike" type="button" disabled aria-pressed="false">Dislike</button>
+      </div>
+      <p id="player-status" class="status" role="status"></p>
+
+      <section id="queue-panel">
+        <h2>Up next</h2>
+        <!-- htmx partial (Decision 11): server-rendered upcoming queue,
+             refreshed by TS body events after advance/skip/feedback. -->
+        <div id="queue-list" hx-get="/ui/queue"
+             hx-trigger="queueLoad from:body, refreshQueue from:body"
+             hx-swap="innerHTML">
+          <p class="empty">Loading queue…</p>
+        </div>
+      </section>
+
+      <section id="cache-panel">
+        <h2>Cache</h2>
+        <p id="cache-status" class="status">checking…</p>
+        <p id="cache-error" class="status cache-error" role="alert"></p>
+        <div class="cache-controls">
+          <button id="btn-pin" type="button" disabled>Pin</button>
+          <label for="cap-input">Cap (MB)</label>
+          <input id="cap-input" type="number" min="100" max="2000" step="10"
+                 value="250">
+          <button id="btn-cap" type="button">Apply</button>
+        </div>
+      </section>
+
+      <!-- ListenBrainz history import (Decision 13; task 9.3): upload
+           with XHR progress, then htmx polls the server-rendered status
+           partial until the job finishes. Personal history stays
+           private; all responses no-store. -->
+      <section id="import-panel">
+        <h2>Import listening history</h2>
+        <p class="hint">
+          Upload a ListenBrainz export (.zip). Imported listens seed
+          your radio as listening history — they never override your
+          likes or skips.
+        </p>
+        <form id="import-form">
+          <input id="import-file" type="file" name="file"
+                 accept=".zip,application/zip">
+          <button type="submit" id="btn-import">Import</button>
+          <button type="button" id="btn-clear-imports">Clear imported history</button>
+        </form>
+        <progress id="import-progress" max="100" value="0" hidden></progress>
+        <p id="import-status" class="status" role="status"></p>
+        <div id="import-job"></div>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

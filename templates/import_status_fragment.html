@@ -1,0 +1,18 @@
+{% if state == "done" %}
+<div class="import-summary">
+  <p class="status">Imported {{ total_listens }} listens — {{ matched }} matched to library, {{ taste_only }} used for taste only.</p>
+</div>
+{% else if state == "failed" %}
+<div>
+  <p class="status cache-error" role="alert">Import failed: {{ error }}</p>
+</div>
+{% else if state == "missing" %}
+<div>
+  <p class="status">Import job not found.</p>
+</div>
+{% else %}
+<div hx-get="/ui/imports/{{ job_id }}" hx-trigger="every 1.5s"
+     hx-swap="outerHTML">
+  <p class="status">Importing… ({{ state }})</p>
+</div>
+{% endif %}

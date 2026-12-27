@@ -1,0 +1,194 @@
+/* Locast PWA shell styles (task 6.1): static and user-agnostic — part of
+   the precached app shell (design.md Decision 11). */
+:root {
+  color-scheme: light dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  font-family: system-ui, sans-serif;
+  margin: 2rem auto;
+  max-width: 34rem;
+  padding: 0 1rem;
+  background: light-dark(#fafafa, #101014);
+  color: light-dark(#181820, #e8e8ec);
+}
+
+h1 {
+  font-size: 1.4rem;
+  margin-bottom: 0.2rem;
+}
+
+h2 {
+  font-size: 1.05rem;
+  margin: 1.4rem 0 0.4rem;
+}
+
+button {
+  font: inherit;
+  padding: 0.5rem 0.9rem;
+  border-radius: 8px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+button[aria-pressed="true"] {
+  outline: 2px solid currentColor;
+}
+
+.controls {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin: 0.8rem 0 0.2rem;
+}
+
+.player-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+#whoami {
+  opacity: 0.8;
+  overflow-wrap: anywhere;
+}
+
+.np-title {
+  font-size: 1.15rem;
+  font-weight: 600;
+  margin: 0.8rem 0 0.1rem;
+  overflow-wrap: anywhere;
+}
+
+.np-artist,
+.np-album {
+  margin: 0.1rem 0;
+  opacity: 0.85;
+  overflow-wrap: anywhere;
+}
+
+.badges {
+  display: flex;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+  margin: 0.4rem 0;
+}
+
+.badge {
+  font-size: 0.72rem;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  padding: 0.05rem 0.5rem;
+  opacity: 0.8;
+}
+
+input[type="range"] {
+  width: 100%;
+  margin: 0.4rem 0 0;
+}
+
+.np-time {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+  font-size: 0.85rem;
+  margin: 0.2rem 0;
+}
+
+.status {
+  min-height: 1.2em;
+  opacity: 0.85;
+  overflow-wrap: anywhere;
+}
+
+.hint {
+  opacity: 0.75;
+}
+
+.empty {
+  opacity: 0.7;
+}
+
+.queue-list {
+  padding-left: 1.6rem;
+  margin: 0.4rem 0;
+}
+
+.queue-item {
+  margin: 0.35rem 0;
+  overflow-wrap: anywhere;
+}
+
+.q-artist {
+  opacity: 0.75;
+  margin-left: 0.4rem;
+}
+
+.q-reasons {
+  margin-left: 0.4rem;
+  display: inline-flex;
+  gap: 0.3rem;
+  flex-wrap: wrap;
+}
+
+#login-form {
+  display: flex;
+  gap: 0.5rem;
+  margin: 0.8rem 0 0.2rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+#login-input {
+  font: inherit;
+  padding: 0.45rem 0.6rem;
+  border-radius: 8px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  flex: 1;
+  min-width: 10rem;
+}
+
+audio {
+  width: 100%;
+  margin-top: 0.4rem;
+}
+
+.cache-controls {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 0.5rem;
+}
+
+.cache-controls label {
+  opacity: 0.8;
+  font-size: 0.9rem;
+}
+
+#cap-input {
+  font: inherit;
+  padding: 0.35rem 0.5rem;
+  border-radius: 8px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  width: 6rem;
+}
+
+.cache-error {
+  color: light-dark(#a1239a, #ff8f8f);
+}

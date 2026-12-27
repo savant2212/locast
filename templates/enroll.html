@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Locast — passkey enrollment</title>
+  <link rel="manifest" href="/manifest.json">
+  <script type="module" src="/static/enroll.js"></script>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, sans-serif; margin: 3rem auto; max-width: 30rem; padding: 0 1rem; }
+    #status { border: 1px solid currentColor; border-radius: 8px; padding: 1rem; margin-top: 1rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Locast passkey enrollment</h1>
+    <p>This one-time link registers your passkey and signs you in. The link
+    is consumed by the first ceremony — if it fails, ask the admin to issue
+    a new enrollment token.</p>
+    <p id="status">Preparing…</p>
+  </main>
+</body>
+</html>
