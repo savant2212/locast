@@ -27,6 +27,7 @@ mod stream;
 #[cfg(test)]
 mod testkit;
 mod ui;
+mod warmcache;
 mod webauthn;
 
 use std::net::SocketAddr;
@@ -715,8 +716,12 @@ async fn main() -> anyhow::Result<()> {
             &cfg.quality.container,
             cfg.transcode.timeout_secs,
         )
-        .map_err(|e| anyhow::anyhow!("transcode cache {}: {e}", cfg.transcode.cache_dir.display()))?,
+        .map_err(|e| anyhow::anyhow!("transcode cache {}: {e}", cfg.transcode.cache_dir.display()))?
+        .with_registry(pool.clone()),
     );
+    // Registry reconciliation (change: degraded-mode-caching, Decision 2):
+    // adopt unregistered artifacts, drop dead rows, sweep orphans.
+    stream_cache.reconcile_registry().await;
     let state = AppState {
         pool: pool.clone(),
         roots: cfg.library_roots.clone(),

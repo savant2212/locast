@@ -2,8 +2,8 @@
 
 ## 1. Artifact registry and migration
 
-- [ ] 1.1 Additive migration for the `cache_artifacts` registry table (cache_key PK, track_id, quality, source_version, size_bytes, path, warmed_at, last_served_at) plus repository helpers (insert on warm, delete on eviction, playable-now query joining current fingerprints, stats aggregates). Verify: migration applies to a fresh and to an existing database; unit tests for each helper.
-- [ ] 1.2 Registry maintenance in the cache lifecycle and startup reconciliation (adopt unregistered files, drop rows whose files are gone; the existing stale-temp sweep stays). Verify: unit test with a real temp cache dir — after mixed warm/evict operations and a simulated stray-file/dead-row startup, registry matches disk exactly.
+- [x] 1.1 Additive migration for the `cache_artifacts` registry table (cache_key PK, track_id, quality, source_version, size_bytes, path, warmed_at, last_served_at) plus repository helpers (insert on warm, delete on eviction, playable-now query joining current fingerprints, stats aggregates). Verify: migration applies to a fresh and to an existing database; unit tests for each helper.
+- [x] 1.2 Registry maintenance in the cache lifecycle and startup reconciliation (adopt unregistered files, drop rows whose files are gone; the existing stale-temp sweep stays). Verify: unit test with a real temp cache dir — after mixed warm/evict operations and a simulated stray-file/dead-row startup, registry matches disk exactly.
 
 ## 2. Cache-first serving
 

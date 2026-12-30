@@ -31,13 +31,15 @@
 //! deferred per design.md (review-1 B/C items); MVP always transcodes to
 //! the configured ladder.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use sqlx::SqlitePool;
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -270,6 +272,10 @@ pub struct StreamCache {
     /// A hung ffmpeg is killed after this long so it can never leak a
     /// concurrency permit (task 5.4).
     timeout_secs: u64,
+    /// Optional artifact registry (change: degraded-mode-caching, Decision 2):
+    /// successful warm jobs insert rows, evictions delete them, serves touch
+    /// `last_served_at`. Caches built without it behave exactly as before.
+    registry: Option<SqlitePool>,
 }
 
 impl StreamCache {
@@ -331,9 +337,17 @@ impl StreamCache {
             encoder,
             ext,
             timeout_secs,
+            registry: None,
         };
         cache.enforce_limit();
         Ok(cache)
+    }
+
+    /// Attach the artifact registry (change: degraded-mode-caching,
+    /// Decision 2): registry rows mirror the on-disk cache lifecycle.
+    pub fn with_registry(mut self, pool: SqlitePool) -> Self {
+        self.registry = Some(pool);
+        self
     }
 
     /// Cache key: `(logical_track_id, quality, source_version)` (Decision 4).
@@ -479,11 +493,13 @@ impl StreamCache {
                     }
                 };
                 entry.set_status(Status::Ready {
-                    path: final_path,
+                    path: final_path.clone(),
                     size,
                 });
                 entry.touch();
-                self.enforce_limit();
+                let victims = self.enforce_limit();
+                self.record_warm(&key, &source, quality, &final_path, size as i64, &victims)
+                    .await;
             }
             Err(msg) => {
                 // ffmpeg failed or timed out: drop any partial temp artifact.
@@ -508,7 +524,11 @@ impl StreamCache {
     /// Refcounted LRU eviction: least-recently-accessed Ready entries with
     /// refcount 0 are deleted until the total size fits the cap. In-flight
     /// and actively-served files are never touched.
-    fn enforce_limit(&self) {
+    ///
+    /// Returns the evicted `(key, path)` pairs so the caller can mirror the
+    /// deletion in the artifact registry (Decision 2). Registry-less caches
+    /// simply ignore the return value.
+    fn enforce_limit(&self) -> Vec<(String, PathBuf)> {
         let victims: Vec<(String, PathBuf)> = {
             let entries = self.entries.lock().unwrap();
             let mut total: u64 = 0;
@@ -529,7 +549,7 @@ impl StreamCache {
                 }
             }
             if total <= self.max_bytes {
-                return;
+                return Vec::new();
             }
             // LRU: least recently accessed first.
             candidates.sort_by_key(|(la, ..)| *la);
@@ -551,6 +571,171 @@ impl StreamCache {
                 tracing::warn!(error = %e, path = %path.display(), "cache eviction delete failed");
             }
             self.entries.lock().unwrap().remove(key);
+        }
+        victims
+    }
+
+    /// Registry maintenance for a completed warm job (Decision 2): delete
+    /// rows for keys this job's limit enforcement just evicted, then insert
+    /// the fresh artifact row. Best-effort throughout — registry drift is
+    /// repaired by startup reconciliation and never by failing playback.
+    async fn record_warm(
+        self: &Arc<Self>,
+        key: &str,
+        source: &SourceChoice,
+        quality: u32,
+        path: &Path,
+        size: i64,
+        evicted: &[(String, PathBuf)],
+    ) {
+        let Some(pool) = self.registry.clone() else {
+            return;
+        };
+        if !evicted.is_empty() {
+            let keys: Vec<String> = evicted.iter().map(|(k, _)| k.clone()).collect();
+            if let Err(e) = crate::warmcache::delete_artifacts(&pool, &keys).await {
+                tracing::warn!(error = %e, "cache artifact registry cleanup failed");
+            }
+        }
+        let row = crate::warmcache::ArtifactRow {
+            cache_key: key.to_string(),
+            track_id: source.info.track_id.clone(),
+            quality: quality as i64,
+            source_version: source.source_version.clone(),
+            size_bytes: size,
+            path: path.to_string_lossy().to_string(),
+            warmed_at: crate::warmcache::now_ms(),
+            last_served_at: None,
+        };
+        if let Err(e) = crate::warmcache::insert_artifact(&pool, &row).await {
+            tracing::warn!(error = %e, key = %key, "cache artifact registry insert failed");
+        }
+    }
+
+    /// Best-effort registry freshness note on a serve (Decision 2):
+    /// `last_served_at` is operator-facing information, never policy —
+    /// a failed update is logged at debug and never affects the stream.
+    pub async fn note_served(&self, key: &str) {
+        let Some(pool) = self.registry.clone() else {
+            return;
+        };
+        if let Err(e) = crate::warmcache::update_last_served(&pool, key, crate::warmcache::now_ms()).await
+        {
+            tracing::debug!(error = %e, "artifact registry serve note failed");
+        }
+    }
+
+    /// Startup reconciliation (Decision 2): make the registry mirror the
+    /// disk exactly.
+    /// - unregistered artifact files are **adopted** (track/version parsed
+    ///   from the key, size and warmed_at from the filesystem);
+    /// - registry rows whose artifact file is gone are **dropped**;
+    /// - files whose track left the catalog (FK rejection) are **orphans**:
+    ///   the key is track-scoped, so they can never be served again and are
+    ///   removed. Foreign (unparseable) files are left alone — the
+    ///   constructor already ignores them.
+    /// Best-effort: every step logs and continues; no registry is a no-op.
+    pub async fn reconcile_registry(self: &Arc<Self>) {
+        let Some(pool) = self.registry.clone() else {
+            return;
+        };
+        // Disk truth: parseable artifact files keyed by cache key.
+        let mut on_disk: HashMap<String, (PathBuf, u64, i64)> = HashMap::new();
+        let read = std::fs::read_dir(&self.dir).map_err(|e| {
+            tracing::warn!(error = %e, "registry reconcile: cache dir unreadable");
+        });
+        let Ok(read) = read else {
+            return;
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(stem) = name.strip_suffix(&format!(".{}", self.ext)) else {
+                continue; // foreign name: the constructor ignores these too
+            };
+            if stem.is_empty() || crate::warmcache::parse_key(stem).is_none() {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or_default();
+            on_disk.insert(stem.to_string(), (path, meta.len(), mtime_ms));
+        }
+        // Registry truth.
+        let rows: Vec<(String,)> = match sqlx::query_as("SELECT cache_key FROM cache_artifacts")
+            .fetch_all(&pool)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, "registry reconcile: query failed");
+                return;
+            }
+        };
+        let registered: HashSet<String> = rows.into_iter().map(|(k,)| k).collect();
+        let dead: Vec<String> = registered
+            .iter()
+            .filter(|k| !on_disk.contains_key(*k))
+            .cloned()
+            .collect();
+        if !dead.is_empty() {
+            match crate::warmcache::delete_artifacts(&pool, &dead).await {
+                Ok(n) => tracing::info!(
+                    dropped = n,
+                    "registry reconcile: dropped rows whose artifact is gone"
+                ),
+                Err(e) => tracing::warn!(error = %e, "registry reconcile: drop failed"),
+            }
+        }
+        // Adopt unregistered files.
+        let mut adopted = 0usize;
+        let mut orphans = 0usize;
+        for (key, (path, size, mtime_ms)) in &on_disk {
+            if registered.contains(key) {
+                continue;
+            }
+            let Some((track, quality, version)) = crate::warmcache::parse_key(key) else {
+                continue;
+            };
+            let row = crate::warmcache::ArtifactRow {
+                cache_key: key.clone(),
+                track_id: track,
+                quality: quality as i64,
+                source_version: version,
+                size_bytes: *size as i64,
+                path: path.to_string_lossy().to_string(),
+                warmed_at: *mtime_ms,
+                last_served_at: None,
+            };
+            match crate::warmcache::insert_artifact(&pool, &row).await {
+                Ok(()) => adopted += 1,
+                Err(e) if e.to_string().contains("FOREIGN KEY") => {
+                    // Orphaned artifact: its track left the catalog.
+                    let _ = std::fs::remove_file(path);
+                    orphans += 1;
+                    tracing::warn!(
+                        path = %path.display(),
+                        "registry reconcile: removed orphaned artifact (track gone)"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, key = %key, "registry reconcile: adopt failed");
+                }
+            }
+        }
+        if adopted > 0 || orphans > 0 || !dead.is_empty() {
+            tracing::info!(
+                adopted,
+                orphans_removed = orphans,
+                dead_rows_dropped = dead.len(),
+                "registry reconcile complete"
+            );
         }
     }
 
@@ -841,6 +1026,9 @@ async fn serve(
         .stream_cache
         .get_or_transcode(&key, &source, quality)
         .await?;
+
+    // Registry freshness (Decision 2): best-effort, never fails a stream.
+    state.stream_cache.note_served(&key).await;
 
     // Range/seek (task 5.3): single `bytes=` ranges → 206 with exact
     // Content-Range; unsatisfiable → 416; anything else → full 200. A
@@ -1490,5 +1678,165 @@ mod tests {
         assert!(!body.is_empty());
         assert_eq!(c.cache.jobs_started(), 1, "prewarmed job served the request");
         std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    // ------------------------------------------- registry lifecycle (1.2)
+
+    fn reg_source(track: &str, version: &str) -> SourceChoice {
+        SourceChoice {
+            info: crate::dedupe::SourceInfo {
+                source_id: format!("s-{track}"),
+                track_id: track.to_string(),
+                rel_path: "a.flac".to_string(),
+                root_path: "/r".to_string(),
+                format: Some("flac".to_string()),
+                bitrate: None,
+                size_bytes: 1000,
+                mtime: 1,
+                duration_ms: 1000,
+                added_at: 1,
+                local: true,
+                unavailable: false,
+            },
+            abs_path: PathBuf::from("/r/a.flac"),
+            source_version: version.to_string(),
+        }
+    }
+
+    async fn reg_pool(dir: &Path) -> sqlx::SqlitePool {
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        for t in ["t1", "t2"] {
+            sqlx::query("INSERT INTO logical_tracks (id, created_at, updated_at) VALUES (?, 1, 1)")
+                .bind(t)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool
+    }
+
+    #[tokio::test]
+    async fn registry_mirrors_warm_and_eviction_lifecycle() {
+        // Mixed warm/evict operations keep the artifact registry in sync
+        // with the disk (change: degraded-mode-caching, task 1.2).
+        let dir = std::env::temp_dir().join(format!("locast-stream-reg-{}", uuid::Uuid::new_v4()));
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let pool = reg_pool(&dir).await;
+        // Tiny cap: the second artifact cannot fit next to the first.
+        let cache = std::sync::Arc::new(
+            StreamCache::new(&cache_dir, 100, 2, "opus", "ogg", 600)
+                .unwrap()
+                .with_registry(pool.clone()),
+        );
+        let v1 = "a".repeat(64);
+        let v2 = "b".repeat(64);
+        let k1 = StreamCache::key("t1", 192, &v1);
+        let k2 = StreamCache::key("t2", 192, &v2);
+        let f1 = cache_dir.join(format!("{k1}.ogg"));
+        let f2 = cache_dir.join(format!("{k2}.ogg"));
+        std::fs::write(&f1, vec![0u8; 60]).unwrap();
+        std::fs::write(&f2, vec![0u8; 60]).unwrap();
+
+        // Warm 1: Ready entry on disk + registry row.
+        cache.insert_ready_entry(&k1, f1.clone(), 60, 1_000);
+        cache
+            .record_warm(&k1, &reg_source("t1", &v1), 192, &f1, 60, &[])
+            .await;
+        assert_eq!(crate::warmcache::stats(&pool).await.unwrap(), (1, 60));
+
+        // Warm 2 with a more recent access time: over cap (120 > 100), so
+        // enforcement evicts k1; record_warm mirrors the eviction.
+        cache.insert_ready_entry(&k2, f2.clone(), 60, 2_000);
+        let victims = cache.enforce_limit();
+        assert_eq!(victims.len(), 1);
+        assert_eq!(victims[0].0, k1);
+        assert!(!f1.exists(), "eviction deletes the artifact file");
+        assert!(!cache.is_ready(&k1));
+        cache
+            .record_warm(&k2, &reg_source("t2", &v2), 192, &f2, 60, &victims)
+            .await;
+
+        // Registry matches the disk exactly: only k2 remains, with its facts.
+        assert_eq!(crate::warmcache::stats(&pool).await.unwrap(), (1, 60));
+        let keys: Vec<(String,)> =
+            sqlx::query_as("SELECT cache_key FROM cache_artifacts").fetch_all(&pool).await.unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0, k2);
+        assert!(f2.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn startup_reconciliation_makes_registry_match_disk() {
+        // Simulated restart with drift: an unregistered artifact (adopt),
+        // a dead registry row (drop), an orphaned artifact whose track left
+        // the catalog (file removed), and a foreign file (untouched).
+        let dir = std::env::temp_dir().join(format!("locast-stream-recon-{}", uuid::Uuid::new_v4()));
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let pool = reg_pool(&dir).await;
+        let v = "c".repeat(64);
+
+        // (a) valid unregistered artifact on disk.
+        let ka = StreamCache::key("t1", 192, &v);
+        let fa = cache_dir.join(format!("{ka}.ogg"));
+        std::fs::write(&fa, vec![7u8; 123]).unwrap();
+        // (b) orphan artifact: 'ghost-track' is not in the catalog.
+        let ko = StreamCache::key("ghost-track", 64, &v);
+        let fo = cache_dir.join(format!("{ko}.ogg"));
+        std::fs::write(&fo, vec![0u8; 10]).unwrap();
+        // (c) foreign file: unparseable name, left alone.
+        let foreign = cache_dir.join("notes.txt");
+        std::fs::write(&foreign, b"hello").unwrap();
+        // (d) dead registry row: t2 registered, file absent.
+        crate::warmcache::insert_artifact(
+            &pool,
+            &crate::warmcache::ArtifactRow {
+                cache_key: StreamCache::key("t2", 192, &v),
+                track_id: "t2".to_string(),
+                quality: 192,
+                source_version: v.clone(),
+                size_bytes: 50,
+                path: "/gone.ogg".to_string(),
+                warmed_at: 1,
+                last_served_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let cache = std::sync::Arc::new(
+            StreamCache::new(&cache_dir, 64 * 1024 * 1024, 2, "opus", "ogg", 600)
+                .unwrap()
+                .with_registry(pool.clone()),
+        );
+        cache.reconcile_registry().await;
+
+        // Registry matches the disk exactly: ka adopted with filesystem
+        // facts, the dead row dropped.
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT cache_key, size_bytes, warmed_at FROM cache_artifacts",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, ka);
+        assert_eq!(rows[0].1, 123);
+        let mtime = std::fs::metadata(&fa)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        assert_eq!(rows[0].2, mtime, "warmed_at comes from the file mtime");
+        // The orphan artifact is removed; the foreign file is untouched.
+        assert!(!fo.exists(), "orphaned artifact (track gone) removed");
+        assert!(foreign.exists(), "foreign file left alone");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
