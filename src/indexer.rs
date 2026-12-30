@@ -247,19 +247,136 @@ fn is_audio(path: &Path) -> bool {
 /// finishes, so changes made mid-scan are still caught by the next pass.
 static SCAN_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+// --- root health (change: library-availability-resilience, Decision 3) -----
+//
+// In-memory per-root scan health. The state machine lives here and logs its
+// transitions; the stacked degraded-mode-caching change consumes it to freeze
+// maintenance and switch queue planning. Deliberately not persisted: a
+// restart re-learns within one poll interval and `Unknown` is honest until
+// then. How the fact reaches the cross-process status surface is task 2.2.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootHealth {
+    /// No scan has completed for this root yet (or state was lost on restart).
+    Unknown,
+    /// The last scan enumerated the root without errors.
+    Ok,
+    /// The last scan hit enumeration errors (mount offline, permissions).
+    Degraded,
+}
+
+#[derive(Debug, Clone)]
+pub struct RootHealthState {
+    pub state: RootHealth,
+    /// Epoch ms of the last error-free scan, if any.
+    pub last_ok_at: Option<i64>,
+    /// Epoch ms of the last scan attempt of any outcome, if any.
+    pub last_scan_at: Option<i64>,
+}
+
+static ROOT_HEALTH: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, RootHealthState>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Record one scan outcome for `root`: update the in-memory state machine,
+/// log transitions at INFO, and persist the timestamp facts to
+/// `root_scan_state` so the separate-process status CLI can report them
+/// (change: library-availability-resilience, Decision 3 as revised).
+async fn record_root_health(pool: &SqlitePool, root: &RootConfig, walk_errors: usize) {
+    let key = root.path.to_string_lossy().to_string();
+    let now = now_ms();
+    let new_state = if walk_errors == 0 {
+        RootHealth::Ok
+    } else {
+        RootHealth::Degraded
+    };
+    // Update under the lock, then release it before any await.
+    let (last_ok, last_scan, prev) = {
+        let mut map = ROOT_HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key.clone()).or_insert(RootHealthState {
+            state: RootHealth::Unknown,
+            last_ok_at: None,
+            last_scan_at: None,
+        });
+        let prev = entry.state;
+        entry.state = new_state;
+        entry.last_scan_at = Some(now);
+        if new_state == RootHealth::Ok {
+            entry.last_ok_at = Some(now);
+        }
+        (entry.last_ok_at, entry.last_scan_at, prev)
+    };
+    if prev != new_state {
+        tracing::info!(root = %key, from = ?prev, to = ?new_state, "root health transition");
+    }
+    if let Err(err) = sqlx::query(
+        "INSERT INTO root_scan_state (root_path, last_ok_at, last_scan_at) VALUES (?, ?, ?) \
+         ON CONFLICT(root_path) DO UPDATE SET \
+           last_ok_at = excluded.last_ok_at, last_scan_at = excluded.last_scan_at",
+    )
+    .bind(&key)
+    .bind(last_ok)
+    .bind(last_scan)
+    .execute(pool)
+    .await
+    {
+        tracing::error!(root = %key, error = %err, "failed to persist root scan state");
+    }
+}
+
+/// Current health snapshot for `root` (Unknown until its first scan).
+/// Read side of the state machine: tests observe through it, and the
+/// stacked degraded-mode-caching change consumes it in production to
+/// freeze maintenance and switch queue planning.
+#[allow(dead_code)]
+pub fn root_health(root: &Path) -> RootHealthState {
+    let key = root.to_string_lossy().to_string();
+    let map = ROOT_HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&key)
+        .cloned()
+        .unwrap_or(RootHealthState {
+            state: RootHealth::Unknown,
+            last_ok_at: None,
+            last_scan_at: None,
+        })
+}
+
+/// Persisted per-root scan timestamps — the cross-process view the status
+/// CLI uses (it cannot see the server's in-memory state machine).
+pub async fn persisted_root_scan_states(
+    pool: &SqlitePool,
+) -> std::collections::HashMap<String, (Option<i64>, Option<i64>)> {
+    let rows: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT root_path, last_ok_at, last_scan_at FROM root_scan_state",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    rows.into_iter()
+        .map(|(path, ok, scan)| (path, (ok, scan)))
+        .collect()
+}
+
 pub async fn scan_root(pool: &SqlitePool, root: &RootConfig) -> ScanReport {
     let _scan_serialized = SCAN_GUARD.lock().await;
     let mut report = ScanReport::default();
     let base = &root.path;
     let mut stack = vec![base.clone()];
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Walk health: any enumeration error makes the "seen" set an unreliable
+    // proof of absence (change: library-availability-resilience, Decision 1),
+    // so unavailability marking is gated on a fully clean walk.
+    let mut walk_errors = 0usize;
     while let Some(dir) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) => {
                 // Temporarily unavailable mount / permission issue: log and
-                // leave catalog entries alone (design.md Decision 3).
+                // leave catalog entries alone (design.md Decision 3;
+                // library-availability-resilience Decision 1: a failed walk
+                // proves nothing about file existence).
                 report.errors.push(format!("read_dir {}: {err}", dir.display()));
+                walk_errors += 1;
                 continue;
             }
         };
@@ -293,7 +410,16 @@ pub async fn scan_root(pool: &SqlitePool, root: &RootConfig) -> ScanReport {
             }
         }
     }
-    mark_missing_unavailable(pool, root, &seen).await;
+    if walk_errors == 0 {
+        mark_missing_unavailable(pool, root, &seen).await;
+    } else {
+        tracing::warn!(
+            root = %root.path.display(),
+            errors = walk_errors,
+            "root walk hit enumeration errors; unavailability marking skipped, catalog entries left untouched"
+        );
+    }
+    record_root_health(pool, root, walk_errors).await;
     report
 }
 
@@ -393,9 +519,10 @@ async fn scan_file(
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<i64>,
     )> = sqlx::query_as(
         "SELECT f.id, f.track_id, f.size_bytes, f.mtime, f.fingerprint, \
-         t.title, t.artist, t.album \
+         t.title, t.artist, t.album, f.unavailable_at \
          FROM file_sources f LEFT JOIN logical_tracks t ON t.id = f.track_id \
          WHERE f.root_path = ? AND f.rel_path = ?",
     )
@@ -414,6 +541,7 @@ async fn scan_file(
         track_title,
         track_artist,
         track_album,
+        old_unavailable,
     )) = existing
     {
         // Unchanged = size+mtime match AND the catalogued track carries
@@ -426,6 +554,30 @@ async fn scan_file(
             && has_text(&track_artist)
             && has_text(&track_album)
         {
+            // Re-discovery clears a stale unavailable flag even when the
+            // file itself is unchanged (library-availability-resilience,
+            // Decision 2): recovery must not require the file to change or
+            // a metadata re-probe. One indexed UPDATE; the early return
+            // above the probe keeps recovery probe-free by construction.
+            if old_unavailable.is_some() {
+                if let Err(err) =
+                    sqlx::query("UPDATE file_sources SET unavailable_at = NULL WHERE id = ?")
+                        .bind(&id)
+                        .execute(pool)
+                        .await
+                {
+                    tracing::error!(
+                        rel = %rel,
+                        error = %err,
+                        "failed to clear unavailable flag on re-discovery"
+                    );
+                } else {
+                    tracing::info!(
+                        rel = %rel,
+                        "re-discovered unchanged; unavailable flag cleared"
+                    );
+                }
+            }
             return Ok(Outcome::Unchanged);
         }
         let mut probed = probe(path)?;
@@ -1484,6 +1636,229 @@ mod tests {
         .is_ok();
         shutdown.store(true, Ordering::Relaxed);
         assert!(found, "watcher/poll rescans should pick up added files");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // --- library-availability-resilience: walk-health marking gate + --------
+    // --- recovery flag reset on unchanged re-discovery ----------------------
+
+    fn avail_root_cfg(root: &Path) -> crate::config::RootConfig {
+        crate::config::RootConfig {
+            path: root.to_path_buf(),
+            kind: crate::config::RootKind::Local,
+            watcher: crate::config::WatcherMode::Off,
+            poll_interval_secs: 300,
+        }
+    }
+
+    async fn flagged_sources(pool: &SqlitePool, root: &Path) -> i64 {
+        let root_str = root.to_string_lossy().to_string();
+        sqlx::query_as::<_, (i64,)>(
+            "SELECT COUNT(*) FROM file_sources WHERE root_path = ? AND unavailable_at IS NOT NULL",
+        )
+        .bind(&root_str)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .0
+    }
+
+    #[tokio::test]
+    async fn failed_walk_of_missing_root_leaves_all_sources_unflagged() {
+        let dir = std::env::temp_dir().join(format!("locast-avail-missing-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        fs::create_dir_all(&root).unwrap();
+        make_audio(&root.join("a.flac"), "Song A", "Artist A");
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg_root = avail_root_cfg(&root);
+
+        let report = crate::indexer::scan_root(&pool, &cfg_root).await;
+        assert_eq!(report.added, 1);
+        assert_eq!(flagged_sources(&pool, &root).await, 0);
+
+        // The root vanishes (mount offline): enumeration cannot happen at all.
+        fs::remove_dir_all(&root).unwrap();
+        let report = crate::indexer::scan_root(&pool, &cfg_root).await;
+        assert!(!report.errors.is_empty(), "enumeration failure is reported");
+        assert_eq!(
+            flagged_sources(&pool, &root).await,
+            0,
+            "a failed walk must not mark any source unavailable"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn partial_walk_error_skips_marking_for_the_whole_root() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("locast-avail-partial-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        let album = root.join("Album");
+        fs::create_dir_all(&album).unwrap();
+        make_audio(&album.join("a.flac"), "Song A", "Artist A");
+        make_audio(&root.join("b.flac"), "Song B", "Artist B");
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg_root = avail_root_cfg(&root);
+
+        let report = crate::indexer::scan_root(&pool, &cfg_root).await;
+        assert_eq!(report.added, 2);
+
+        // One subdirectory becomes unreadable (permission hiccup); the base
+        // still enumerates and b.flac is seen — yet the walk as a whole is
+        // unhealthy, so nothing of this root may be marked.
+        fs::set_permissions(&album, fs::Permissions::from_mode(0o000)).unwrap();
+        let report = crate::indexer::scan_root(&pool, &cfg_root).await;
+        assert!(!report.errors.is_empty(), "unreadable subdir is reported");
+        assert_eq!(
+            flagged_sources(&pool, &root).await,
+            0,
+            "no source of the root is marked while the walk had enumeration errors"
+        );
+
+        fs::set_permissions(&album, fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn healthy_walk_still_marks_removed_files() {
+        let dir = std::env::temp_dir().join(format!("locast-avail-removed-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        fs::create_dir_all(&root).unwrap();
+        make_audio(&root.join("a.flac"), "Song A", "Artist A");
+        make_audio(&root.join("b.flac"), "Song B", "Artist B");
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg_root = avail_root_cfg(&root);
+
+        crate::indexer::scan_root(&pool, &cfg_root).await;
+        fs::remove_file(root.join("a.flac")).unwrap();
+        let report = crate::indexer::scan_root(&pool, &cfg_root).await;
+        assert!(report.errors.is_empty(), "healthy walk has no errors");
+        assert_eq!(
+            flagged_sources(&pool, &root).await,
+            1,
+            "an error-free walk still marks genuinely removed files"
+        );
+        let b_flagged: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM file_sources WHERE rel_path = 'b.flac' AND unavailable_at IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(b_flagged.0, 0, "the surviving file stays available");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn rediscovered_unchanged_file_clears_unavailable_flag() {
+        let dir = std::env::temp_dir().join(format!("locast-avail-reset-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        fs::create_dir_all(&root).unwrap();
+        make_audio(&root.join("a.flac"), "Song A", "Artist A");
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg_root = avail_root_cfg(&root);
+
+        crate::indexer::scan_root(&pool, &cfg_root).await;
+        sqlx::query("UPDATE file_sources SET unavailable_at = 12345 WHERE rel_path = 'a.flac'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // File untouched on disk: the scan re-discovers it unchanged.
+        let report = crate::indexer::scan_root(&pool, &cfg_root).await;
+        assert_eq!(report.unchanged, 1, "still counted as unchanged");
+        assert_eq!(report.added, 0);
+        assert_eq!(report.updated, 0);
+        assert_eq!(
+            flagged_sources(&pool, &root).await,
+            0,
+            "re-discovery clears the stale flag without any file change"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn flagged_changed_file_takes_the_update_path() {
+        let dir = std::env::temp_dir().join(format!("locast-avail-changed-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        fs::create_dir_all(&root).unwrap();
+        make_audio(&root.join("a.flac"), "Song A", "Artist A");
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg_root = avail_root_cfg(&root);
+
+        crate::indexer::scan_root(&pool, &cfg_root).await;
+        sqlx::query("UPDATE file_sources SET unavailable_at = 12345 WHERE rel_path = 'a.flac'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // File changed while flagged: size/mtime differ → normal re-probe path.
+        make_audio_with_extras(&root.join("a.flac"), "Song A", "Artist A", "Test Album", 5, &[]);
+        let report = crate::indexer::scan_root(&pool, &cfg_root).await;
+        assert_eq!(report.updated, 1, "changed file goes through the update path");
+        assert_eq!(flagged_sources(&pool, &root).await, 0, "flag cleared by the update");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn root_health_tracks_scan_outcomes() {
+        let dir = std::env::temp_dir().join(format!("locast-health-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        fs::create_dir_all(&root).unwrap();
+        make_audio(&root.join("a.flac"), "Song A", "Artist A");
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg_root = avail_root_cfg(&root);
+
+        // Never scanned → Unknown.
+        assert_eq!(
+            crate::indexer::root_health(&root).state,
+            crate::indexer::RootHealth::Unknown
+        );
+
+        // Healthy scan → Ok with timestamps set, persisted for the CLI.
+        crate::indexer::scan_root(&pool, &cfg_root).await;
+        let h = crate::indexer::root_health(&root);
+        assert_eq!(h.state, crate::indexer::RootHealth::Ok);
+        let first_ok = h.last_ok_at.expect("last_ok_at set on healthy scan");
+        assert!(h.last_scan_at.is_some());
+        let persisted = crate::indexer::persisted_root_scan_states(&pool).await;
+        let (p_ok, p_scan) = persisted
+            .get(root.to_string_lossy().as_ref())
+            .expect("root_scan_state row written");
+        assert_eq!(*p_ok, Some(first_ok), "persisted last_ok matches memory");
+        assert!(p_scan.is_some());
+
+        // Enumeration failure → Degraded; last success preserved.
+        fs::remove_dir_all(&root).unwrap();
+        crate::indexer::scan_root(&pool, &cfg_root).await;
+        let h = crate::indexer::root_health(&root);
+        assert_eq!(h.state, crate::indexer::RootHealth::Degraded);
+        assert_eq!(h.last_ok_at, Some(first_ok), "last successful scan preserved");
+        assert!(h.last_scan_at.expect("last_scan_at set") >= first_ok);
+
+        // Recovered → Ok again with a non-older last success.
+        fs::create_dir_all(&root).unwrap();
+        make_audio(&root.join("a.flac"), "Song A", "Artist A");
+        crate::indexer::scan_root(&pool, &cfg_root).await;
+        let h = crate::indexer::root_health(&root);
+        assert_eq!(h.state, crate::indexer::RootHealth::Ok);
+        assert!(h.last_ok_at.expect("ok again") >= first_ok);
 
         std::fs::remove_dir_all(&dir).ok();
     }

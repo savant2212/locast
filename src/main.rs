@@ -304,6 +304,17 @@ fn router(state: AppState) -> Router {
 
 /// Server-local CLI dispatch (design.md Decision 10). Returns `Some(exit)`
 /// when a CLI command was handled; `None` means "run the server".
+/// Human-readable UTC timestamp for the status surface; `never` when the
+/// fact was not recorded yet.
+fn fmt_opt_datetime(ms: Option<i64>) -> String {
+    match ms {
+        Some(ms) => chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+            .map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+            .unwrap_or_else(|| "—".to_string()),
+        None => "never".to_string(),
+    }
+}
+
 async fn cli_dispatch(cfg: &config::Config, args: &[String]) -> anyhow::Result<Option<()>> {
     let (cmd, sub, third) = (
         args.get(1).map(String::as_str),
@@ -465,6 +476,37 @@ async fn cli_dispatch(cfg: &config::Config, args: &[String]) -> anyhow::Result<O
                 match res {
                     Ok(value) => println!("{name}: ok ({value})"),
                     Err(err) => println!("{name}: FAILED — {err}"),
+                }
+            }
+            // Per-root health (change: library-availability-resilience):
+            // current reachability probed live — this CLI is a separate
+            // process and cannot see the server's in-memory state machine —
+            // merged with the persisted scan-fact timestamps. The probe runs
+            // off the async executor like the readiness root check (a hung
+            // NAS stat must not stall the CLI silently).
+            if !cfg.library_roots.is_empty() {
+                let roots_for_probe: Vec<std::path::PathBuf> =
+                    cfg.library_roots.iter().map(|r| r.path.clone()).collect();
+                let reachability: Vec<bool> = tokio::task::spawn_blocking(move || {
+                    roots_for_probe
+                        .iter()
+                        .map(|p| std::fs::read_dir(p).is_ok())
+                        .collect()
+                })
+                .await
+                .unwrap_or_default();
+                let persisted = indexer::persisted_root_scan_states(&pool).await;
+                for (root, reachable) in cfg.library_roots.iter().zip(reachability) {
+                    let key = root.path.to_string_lossy().to_string();
+                    let (last_ok, last_scan) =
+                        persisted.get(&key).copied().unwrap_or((None, None));
+                    println!(
+                        "root {}: {} (last ok {}, last scan {})",
+                        key,
+                        if reachable { "ok" } else { "degraded" },
+                        fmt_opt_datetime(last_ok),
+                        fmt_opt_datetime(last_scan),
+                    );
                 }
             }
             if report.ok() {
