@@ -609,3 +609,92 @@ semantics `outage_miss_is_retryable_not_absent` +
 `outage_strict_rung_no_substitution`, queue payload 5.1, reclaim 5.2,
 example values = `CacheConfig` defaults). No code changes ⇒ suite not
 re-run.
+
+## Task 7.1 — Real-instance degraded drill (completed 2027-01-01)
+
+Full end-to-end drill on the live instance (:18099, real DB, real
+`/Volumes/music` SMB mount — the desktop-hosted library this change
+exists for). User-approved: instance restart, drill knobs, and
+unmount/mount driven by the agent.
+
+**Setup.** Live process (predating the whole change) replaced with the
+new binary; warm-up accelerated with temporary drill knobs
+(`fill_concurrency = 4`, `fill_rate_limit = 16 MiB/s`) — restored to
+defaults afterwards. Measured reality: the **SMB mount is the
+ceiling** (~6.7 MiB/s aggregate source reads), not the rate cap — the
+raised cap was never reached. Fill pace varied 14–57 tracks/min with
+file sizes; **warm climbed 0 → 1275/1281 (99.5%) in ~59 min, 8.14 GiB
+of the 20 GiB budget** (full 1281/1281, 8.2 GiB shortly after).
+
+**Outage** (`diskutil unmount force /Volumes/music`, 22:44 UTC):
+
+| Check | Result |
+|---|---|
+| `locast status` | root degraded, `degraded mode: yes`, warm 1281/1281 @ 192, 8.2 GiB / 20 GiB, 0 pending |
+| Queue planning | `"degraded": true`, **12/12 upcoming from the cached set** (stale entries replaced) |
+| Cached stream + Range | **206**, exact partial content, ~10 ms |
+| Uncached rung `?quality=64` | **503** retryable (strict rung — no silent 192 substitution) |
+| Unknown track | **404** (reserved semantics intact) |
+| Advance during outage | 200; head advanced from the cached set; **play_history +1** (`completed` — natural-completion semantics intact) |
+| Fill during outage | 0 activity — backlog empty at 100% warm (freeze mechanism itself covered by the 5.2 e2e) |
+
+Readiness line (`library_roots: FAILED`, `status: not ready`) is the
+predecessor change's honest dependency report — the service itself kept
+serving from cache throughout.
+
+**Recovery** (user remounted; the server's own 300 s poll scan caught
+it — `Degraded → Ok` at 22:58:35 UTC, no human action):
+
+- Queue re-widened: `degraded: false`, depth 12 (with a 100%-warm set
+  every track is playable, so the restriction lifting is trivially
+  satisfied); `locast status`: root ok, `degraded mode: no`,
+  `status: ready`.
+- Source path restored: `?quality=64` request **transcoded on demand**
+  (206, 2.5 s) — strict rung semantics, fresh artifact cached.
+- Orphan reclaim: nothing to reclaim (no fingerprint changes during
+  the window — the path itself is the 5.2 e2e).
+- Fill resume: structural (backlog empty at full coverage).
+
+**Cleanup.** Drill knobs restored (`fill: 1 worker(s), rate cap
+256 KiB/s` confirmed in the final status), final restart for
+runtime↔config consistency, drill session row deleted. Warm set left
+at **1281/1281, 8.2 GiB** — the real instance now rides through any
+outage at full coverage.
+
+**Anomalies investigated en route (all closed):**
+- *Range "anomaly"* (200-full instead of 206 on some requests): the
+  **server was correct** — instrumented reproduction showed a few test
+  invocations had sent `bytes 0-1023` (space) instead of `bytes=0-1023`;
+  the documented MVP fallback (malformed range → full 200) handled it.
+  Correct headers → 206 everywhere (hit path, produce path, 20× loop,
+  suite green). Instrumentation removed; tree clean.
+- *One transient episode* on a pre-restart process: a sqlx worker stuck
+  in a WAL commit stalled `note_served` (awaited inline by `serve()`
+  before responding) → one non-responsive request. No recurrence
+  across two further restarts and the whole drill; the startup
+  reconcile rebuilds in-memory cache entries from disk, so cache hits
+  survive restarts mid-outage.
+- *Known edge, documented not fixed:* startup `enforce_pressure` runs
+  before the first scan (health `Unknown`) — a restart *during an
+  outage* with a near-capacity cache could trim lowest-value excess
+  before Degraded is established. Freeze obligation begins at the
+  Degraded transition (letter-compliant); impact bounded to the
+  over-watermark excess.
+
+## Task 7.2 — Quality gate (completed 2027-01-01)
+
+- `cargo test`: **222 passed / 0 failed / 1 ignored** — the ignored
+  one is the pre-existing `pathmeta::tests::corpus_smoke_on_real_library_dump`
+  (corpus-dependent; run explicitly via `--ignored`: passes). Re-run
+  after the review chore (`b53fc2c`).
+- `cargo build` warnings: **7** = pre-existing baseline (retention's
+  stale `allow(dead_code)` removed in the chore without moving the
+  count).
+- Client untouched by this change ⇒ TS check/JS suites optional — run
+  anyway as domain-relevant evidence: `npm run build` (esbuild)
+  succeeds; `npm test` — quality selection, IndexedDB cache, and
+  stream-failure skip-and-advance checks all pass.
+
+**Change complete: 15/15 tasks.** Ready to archive (order: this
+change archives after `library-availability-resilience`, which is
+already archived).

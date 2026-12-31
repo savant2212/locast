@@ -33,8 +33,8 @@
 
 ## 7. Real-instance verification
 
-- [ ] 7.1 End-to-end degraded drill on the real library: warm coverage climbs to ~100% within budget (1356 tracks @192 ≈ 8.8 GiB ≤ 20 GiB); simulate an outage (desktop offline or root made unreachable) → status shows degraded, queue plans from cache, cached tracks stream via API (206, play history semantics intact), uncached requests surface as retryable skips; recovery → re-warm of changes and queue re-widening. Record evidence in `verification-notes.md`.
-- [ ] 7.2 Quality gate: full `cargo test` green with warnings at the pre-existing baseline; TypeScript check and JS suites green if the client was touched; esbuild build succeeds.
+- [x] 7.1 End-to-end degraded drill on the real library: warm coverage climbs to ~100% within budget (1356 tracks @192 ≈ 8.8 GiB ≤ 20 GiB); simulate an outage (desktop offline or root made unreachable) → status shows degraded, queue plans from cache, cached tracks stream via API (206, play history semantics intact), uncached requests surface as retryable skips; recovery → re-warm of changes and queue re-widening. Record evidence in `verification-notes.md`.
+- [x] 7.2 Quality gate: full `cargo test` green with warnings at the pre-existing baseline; TypeScript check and JS suites green if the client was touched; esbuild build succeeds.
 
 ## Workflow follow-up
 
