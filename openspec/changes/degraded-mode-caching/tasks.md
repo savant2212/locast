@@ -8,7 +8,7 @@
 ## 2. Cache-first serving
 
 - [x] 2.1 Reorder the stream serving path: resolve source and compute the cache key from catalog data → consult registry/cache → Ready artifact serves with unchanged Range semantics and **no source access**; miss with reachable source transcodes as today; miss with unreachable source returns retryable 503; 404 remains unknown/tombstoned tracks only. Verify: e2e/unit — a Ready artifact serves while the root path is made unreachable; a miss under the same condition yields 503; unknown track still 404; all existing stream tests pass unmodified.
-- [ ] 2.2 Verify the PWA player treats a stream 503 as skip-and-advance (adjust the client only if the check fails). Verify: scripted/JS test demonstrating advance-on-503; record the outcome (adjusted or confirmed-already-handling) in verification notes.
+- [x] 2.2 Verify the PWA player treats a stream 503 as skip-and-advance (adjust the client only if the check fails). Verify: scripted/JS test demonstrating advance-on-503; record the outcome (adjusted or confirmed-already-handling) in verification notes.
 
 ## 3. Warm-set fill
 

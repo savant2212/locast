@@ -1099,9 +1099,14 @@ export async function init(user: { userId: string }): Promise<void> {
       void enterOfflineMode();
       return;
     }
-    setStatus(
-      "Playback error — the track may be unavailable (server, transcode or rate limit). Try again.",
-    );
+    // Server reachable, stream failed. During a library outage a cold rung
+    // answers 503 (degraded-mode-caching, design Decision 7): skip and
+    // advance so the radio keeps playing instead of stalling on "try
+    // again". Skip is the existing advance primitive — the server hook
+    // evicts, promotes and refills, and that refill is what lets
+    // degraded-mode planning replace the unplayable entry.
+    setStatus("Stream unavailable — skipping to the next track.");
+    void onSkip();
   });
   // Continuous setPositionState feed for head-unit progress bars
   // (Decision 15 interim): timeupdate plus the metadata events.

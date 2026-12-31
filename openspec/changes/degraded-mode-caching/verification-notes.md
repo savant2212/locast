@@ -106,3 +106,37 @@ Full-suite note: one run showed a single flake in `queue::tests::stale_and_doubl
 are_rejected` (advance-staleness timing; queue.rs untouched by this change). Not
 reproducible: 1 isolated rerun + 3 consecutive full runs green. Suite at 2.1:
 **196 passed / 0 failed / 1 ignored** (193 + 3 new); warnings **7** = baseline.
+
+## Task 2.2 — Client 503 handling: outcome = **adjusted** (2026-12-31)
+
+The design's premise ("it already handles stream errors as skip — confirm") **failed the
+check**: `ts/player.ts`'s audio `error` handler, in the online + server-reachable branch,
+only displayed "Playback error — the track may be unavailable (server, transcode or rate
+limit). Try again." and **stalled** — no advance. During an outage every cold-rung 503
+would have frozen the radio on that message.
+
+Adjustment (minimal, per Decision 7's "no new client features"): the online branch now
+sets "Stream unavailable — skipping to the next track." and calls the **existing `onSkip()`
+primitive** — the same advance path the hardware `nexttrack` handler uses. Skip is the right
+primitive because the server hook evicts + promotes + **refills**, and that refill is exactly
+what lets degraded-mode planning (task 6) replace the unplayable entry. Offline branches
+(offline-mode advance, `navigator.onLine` → offline mode) unchanged.
+
+Known trade-off (accepted, design Decision 1/7): an infra-caused skip records a skip
+feedback at position ~0 (early-skip demotion in the sequencer; decay resurfaces skipped
+tracks). A stricter "advance without taste signal" would need a new endpoint/feature, which
+Decision 7 rules out; revisit only if degraded-mode skip rates prove painful.
+
+Verification — `scripts/test-streamskip.mjs` (new, wired into `npm test`): bundles the real
+`ts/player.ts` with esbuild and drives it in plain node against DOM/fetch/IndexedDB stubs
+(fake-indexeddb, same harness pattern as test-cache.mjs). Simulates the outage (every
+`/api/stream/*` answer 503; the queue advances only via a recorded skip, mirroring the
+server hook) and asserts:
+- head track loads with a quality-rung stream src;
+- firing the audio `error` event (what a 503 looks like to the element) synchronously sets
+  the skip announcement;
+- a `skip` feedback for the failed track is POSTed, and the player **advances**: the next
+  track's stream src loads;
+- no like/dislike (taste) feedback is invented by the error path.
+Result: **passed**; `npm test` (quality + cache + streamskip) all green; `npm run build`
+regenerates `static/app.js` (gitignored build artifact) with the fix included.
