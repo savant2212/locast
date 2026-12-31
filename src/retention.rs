@@ -31,12 +31,8 @@
 //! 5): no periodic ranking pass, no cached ranks. Signals older than 10
 //! half-lives are dropped at query time (< 0.1% residual weight).
 //!
-//! Staged module: the production caller is the pressure-driven eviction
-//! (task 4.2). Until then the whole module carries a file-level
-//! `allow(dead_code)`; remove it when 4.2 wires the call site.
-
-// Staged for task 4.2 (eviction consumes `score_tracks`).
-#![allow(dead_code)]
+//! Production caller: the pressure-driven eviction (task 4.2,
+//! [`crate::stream::StreamCache::enforce_pressure`]).
 
 use std::collections::{HashMap, HashSet};
 
