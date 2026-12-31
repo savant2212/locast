@@ -698,6 +698,12 @@ async fn main() -> anyhow::Result<()> {
         .with_registry(pool.clone())
         .with_fill_lane(cfg.cache.fill_concurrency.max(1))
         .with_watermark(cfg.cache.watermark_pct)
+        .with_freeze_roots(
+            cfg.library_roots
+                .iter()
+                .map(|r| r.path.clone())
+                .collect(),
+        )
         .with_retention(cfg.cache.clone(), cfg.sequencer.clone()),
     );
     // Registry reconciliation (change: degraded-mode-caching, Decision 2):

@@ -35,6 +35,12 @@ use std::time::{Duration, Instant};
 use sqlx::SqlitePool;
 use tokio::sync::Notify;
 
+/// Worker yield between freeze attempts (task 5.2): a fully-degraded
+/// queue re-queues every track, and this bounds the spin to one cycle
+/// per track per second. Recovery drains at normal pace — the yield
+/// only applies while a source root is Degraded.
+const FREEZE_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 /// Fill policy, mapped from the `[cache]` config section (Decision 8) plus
 /// the configured default quality rung.
 #[derive(Debug, Clone)]
@@ -61,6 +67,9 @@ pub struct FillStats {
     pub completed: u64,
     pub failed: u64,
     pub skipped: u64,
+    /// Freeze-yields on degraded roots (task 5.2): attempts that
+    /// re-queued instead of processing.
+    pub frozen: u64,
     pub in_flight: usize,
     pub max_in_flight: usize,
     pub queue_len: usize,
@@ -85,6 +94,7 @@ pub struct FillService {
     completed: AtomicU64,
     failed: AtomicU64,
     skipped: AtomicU64,
+    frozen: AtomicU64,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
 }
@@ -110,6 +120,7 @@ impl FillService {
             completed: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
+            frozen: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
         }
@@ -218,21 +229,47 @@ impl FillService {
             // during the job must queue again (the file may have changed
             // mid-transcode; the rerun warms the new version).
             self.pending.lock().unwrap().remove(&track_id);
-            self.process(&track_id).await;
+            if !self.process(&track_id).await {
+                // Frozen (task 5.2): the source root is degraded and the
+                // track was re-queued. Yield before the next attempt so
+                // a fully-degraded queue cannot hot-spin.
+                tokio::time::sleep(FREEZE_RETRY_DELAY).await;
+            }
         }
     }
 
-    /// One fill attempt: resolve the preferred source from catalog state,
-    /// pace against the rate cap, run the cache-lane job.
-    async fn process(&self, track_id: &str) {
-        let Some(source) = resolve_source(&self.pool, &self.local_roots, track_id).await else {
-            // No playable source per catalog state, or the source is
-            // unreachable right now: the discovery trigger or the restart
-            // backlog re-offers the track; fill never stalls the queue on
-            // it (Decision 4's freeze shape).
+    /// One fill attempt: resolve the preferred source from catalog
+    /// state, freeze-yield on a degraded root, pace against the rate
+    /// cap, run the cache-lane job. Returns `false` only when the track
+    /// was **frozen** (re-queued, not consumed — task 5.2).
+    async fn process(&self, track_id: &str) -> bool {
+        // Catalog resolution only (Decision 3 order); no source access yet.
+        let Some(source) = resolve_choice(&self.pool, &self.local_roots, track_id).await else {
+            // No playable source per catalog state: nothing to warm.
             self.skipped.fetch_add(1, Ordering::Relaxed);
-            return;
+            return true;
         };
+        // Freeze (task 5.2, design Decision 6): the source's root is
+        // degraded — fill has nothing to read and must not consume the
+        // track. Re-queue (dedupe slot restored) so recovery resumes it
+        // in place; the worker yields between attempts.
+        if crate::indexer::root_health(std::path::Path::new(&source.info.root_path)).state
+            == crate::indexer::RootHealth::Degraded
+        {
+            self.frozen.fetch_add(1, Ordering::Relaxed);
+            let mut queue = self.queue.lock().unwrap();
+            let mut pending = self.pending.lock().unwrap();
+            queue.push_back(track_id.to_string());
+            pending.insert(track_id.to_string());
+            return false;
+        }
+        if !source.abs_path.is_file() {
+            // Root healthy but the file unreachable right now: the
+            // discovery trigger or the restart backlog re-offers the
+            // track; fill never stalls the queue on it.
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         let key =
             crate::stream::StreamCache::key(track_id, self.cfg.default_rung, &source.source_version);
 
@@ -258,6 +295,7 @@ impl FillService {
                 self.skipped.fetch_add(1, Ordering::Relaxed);
             }
         }
+        true
     }
 
     /// Rate cap (Decision 4): advance the shared gate by
@@ -292,6 +330,7 @@ impl FillService {
             completed: self.completed.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
             skipped: self.skipped.load(Ordering::Relaxed),
+            frozen: self.frozen.load(Ordering::Relaxed),
             in_flight: self.in_flight.load(Ordering::Relaxed),
             max_in_flight: self.max_in_flight.load(Ordering::Relaxed),
             queue_len: self.queue.lock().unwrap().len(),
@@ -307,14 +346,11 @@ impl FillService {
 }
 
 /// Resolve the preferred source for `track_id` from **catalog state
-/// alone** (design Decision 3 order): preferred-source ordering over the
-/// track's available sources, then a reachability check. `None` when the
-/// track has no available source, or its file is not on disk right now
-/// (root degraded/offline) — callers re-offer the track later (fill
-/// re-queues on discovery/restart; the queue-head hook retries on the
-/// next refill). Shared by the fill workers and the queue-head pre-warm
-/// (task 3.2) so both resolve sources identically.
-pub async fn resolve_source(
+/// alone** — no filesystem access. `None` when the track has no
+/// available source. Reachability is the callers' business: fill checks
+/// root health + file presence itself (task 5.2 freeze); the queue-head
+/// pre-warm hook checks file presence via [`resolve_source`].
+pub async fn resolve_choice(
     pool: &SqlitePool,
     local_roots: &[String],
     track_id: &str,
@@ -326,15 +362,30 @@ pub async fn resolve_source(
     )
     .cloned()?;
     let abs_path = std::path::Path::new(&chosen.root_path).join(&chosen.rel_path);
-    if !abs_path.is_file() {
-        return None;
-    }
     let version = crate::stream::source_version(&chosen);
     Some(crate::stream::SourceChoice {
         info: chosen,
         abs_path,
         source_version: version,
     })
+}
+
+/// [`resolve_choice`] plus the reachability check: `None` when the file
+/// is not on disk right now (root degraded/offline, or the file is
+/// gone) — callers re-offer the track later (fill re-queues on
+/// discovery/restart; the queue-head hook retries on the next refill).
+/// Shared by the queue-head pre-warm (task 3.2) so both resolve
+/// sources identically.
+pub async fn resolve_source(
+    pool: &SqlitePool,
+    local_roots: &[String],
+    track_id: &str,
+) -> Option<crate::stream::SourceChoice> {
+    let source = resolve_choice(pool, local_roots, track_id).await?;
+    if !source.abs_path.is_file() {
+        return None;
+    }
+    Some(source)
 }
 
 #[cfg(test)]
@@ -686,5 +737,154 @@ mod tests {
         assert_eq!(s.queue_len, 0);
         assert_eq!(s.completed, 0);
         std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn degraded_freeze_and_recovery_resume() {
+        // task 5.2 e2e through real transitions: a chmod-000 root
+        // produces a genuine walk-error Degraded transition; fill
+        // freezes (the track re-queues instead of being consumed), and
+        // the recovery scan re-queues the changed file, reclaims the
+        // stale orphan, and resumes warming in place.
+        let dir = std::env::temp_dir().join(format!(
+            "locast-warmset-freeze-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let root = dir.join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        crate::testkit::seed_playable_track(&pool, &root, "t0", "s0", "a.wav", "One", "A", 1).await;
+        crate::testkit::seed_playable_track(&pool, &root, "t1", "s1", "b.wav", "Two", "A", 1).await;
+        let cache = Arc::new(
+            crate::stream::StreamCache::new(
+                &dir.join("cache"),
+                64 * 1024 * 1024,
+                2,
+                "opus",
+                "ogg",
+                600,
+            )
+            .unwrap()
+            .with_fill_lane(1)
+            .with_registry(pool.clone()),
+        );
+        let fill = Arc::new(FillService::new(
+            pool.clone(),
+            Arc::clone(&cache),
+            FillConfig {
+                warm_enabled: true,
+                backlog_enabled: false,
+                fill_concurrency: 1,
+                fill_rate_limit: 0,
+                default_rung: 192,
+            },
+            vec![root.to_string_lossy().to_string()],
+        ));
+        fill.spawn();
+        let root_cfg = crate::config::RootConfig {
+            path: root.clone(),
+            kind: crate::config::RootKind::Local,
+            watcher: crate::config::WatcherMode::Off,
+            poll_interval_secs: 300,
+        };
+
+        // Baseline: t0 warms while healthy.
+        fill.enqueue_discovered(&["t0".to_string()]);
+        wait_until(|| fill.stats().completed == 1, "t0 warms").await;
+
+        // Outage: chmod-000 root ⇒ genuine walk error ⇒ Degraded.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let report = crate::indexer::scan_root(&pool, &root_cfg).await;
+        assert!(!report.errors.is_empty(), "the walk must fail");
+        assert_eq!(
+            crate::indexer::root_health(&root).state,
+            crate::indexer::RootHealth::Degraded
+        );
+        // Filesystem back (health stays Degraded until the next scan).
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Freeze: t1's discovery re-queues instead of warming. Sampled
+        // across a full worker cycle (~1s yield per attempt): the track
+        // is in the queue for most of each cycle, so a bounded poll
+        // cannot miss it.
+        fill.enqueue_discovered(&["t1".to_string()]);
+        wait_until(|| fill.stats().frozen >= 1, "freeze-yield").await;
+        let mut seen_queued = false;
+        for _ in 0..120 {
+            if fill.queued().contains(&"t1".to_string()) {
+                seen_queued = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            seen_queued,
+            "frozen track re-queues rather than being consumed"
+        );
+        let (n, _) = crate::warmcache::stats(&pool).await.unwrap();
+        assert_eq!(n, 1, "t1 was not warmed while frozen");
+
+        // Stale orphan: a registry row with a bogus fingerprint plus
+        // its file on disk — what a changed source leaves behind.
+        let bogus_key = format!("t1-192-{}", "ff".repeat(32));
+        let bogus_path = dir.join("cache").join(format!("{bogus_key}.ogg"));
+        std::fs::write(&bogus_path, b"x").unwrap();
+        crate::warmcache::insert_artifact(
+            &pool,
+            &crate::warmcache::ArtifactRow {
+                cache_key: bogus_key.clone(),
+                track_id: "t1".to_string(),
+                quality: 192,
+                source_version: "ff".repeat(32),
+                size_bytes: 1,
+                path: bogus_path.to_string_lossy().to_string(),
+                warmed_at: crate::auth::now_ms_public(),
+                last_served_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Recovery: change t1's content, rescan through the production
+        // path (scan_all_roots forwards discoveries to fill).
+        crate::testkit::make_sine_fixture(&root.join("b.wav"), 3);
+        crate::indexer::scan_all_roots(
+            &pool,
+            &[root_cfg],
+            &crate::config::EnrichmentConfig::default(),
+            Some(fill.as_ref()),
+        )
+        .await;
+        assert_eq!(
+            crate::indexer::root_health(&root).state,
+            crate::indexer::RootHealth::Ok
+        );
+        // Orphan reclaimed: row + file.
+        assert!(!bogus_path.exists(), "stale artifact file reclaimed");
+        let t1_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT cache_key, source_version FROM cache_artifacts WHERE track_id = 't1'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(
+            t1_rows.iter().all(|(k, _)| k != &bogus_key),
+            "stale row reclaimed"
+        );
+        // Resume: t1 warms in place with the new version.
+        wait_until(|| fill.stats().completed == 2, "t1 warms after recovery").await;
+        let t1_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT cache_key, source_version FROM cache_artifacts WHERE track_id = 't1'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(t1_rows.len(), 1, "exactly one artifact for t1");
+        assert_ne!(t1_rows[0].1, "ff".repeat(32), "the new version, not the stale one");
+        assert!(fill.stats().frozen >= 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

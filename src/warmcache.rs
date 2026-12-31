@@ -156,6 +156,66 @@ pub fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
+/// Reclaim registry rows whose fingerprint no longer matches the
+/// catalog (change: degraded-mode-caching, task 5.2 — design Decision 6
+/// recovery). A row is kept when **any** source of its track still
+/// fingerprints to the row's `source_version` — unavailable sources
+/// included (the catalog keeps history, so matching stays conservative;
+/// a temporarily-gone file does not lose its artifact). Stale rows
+/// (changed source content) leave together with their artifact file, so
+/// the refill warms the new version cleanly. Called on the
+/// Degraded→Ok root-health transition; returns the number reclaimed.
+pub async fn reclaim_fingerprint_orphans(pool: &SqlitePool) -> anyhow::Result<u64> {
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT cache_key, track_id, source_version, path FROM cache_artifacts",
+    )
+    .fetch_all(pool)
+    .await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut track_ids: Vec<String> = Vec::new();
+    {
+        let mut seen = std::collections::HashSet::new();
+        for (_, track, _, _) in &rows {
+            if seen.insert(track.clone()) {
+                track_ids.push(track.clone());
+            }
+        }
+    }
+    // Current fingerprints per track. `local_roots` only affects
+    // ordering preference, never the fingerprint hash — empty is fine.
+    let by_track = crate::dedupe::sources_for_tracks(pool, &track_ids, &[]).await;
+    let mut stale: Vec<(String, String)> = Vec::new(); // (cache_key, path)
+    for (key, track, version, path) in rows {
+        let matches = by_track
+            .get(&track)
+            .map(|sources| {
+                sources
+                    .iter()
+                    .any(|s| crate::stream::source_version(s) == version)
+            })
+            .unwrap_or(false);
+        if !matches {
+            stale.push((key, path));
+        }
+    }
+    if stale.is_empty() {
+        return Ok(0);
+    }
+    let keys: Vec<String> = stale.iter().map(|(k, _)| k.clone()).collect();
+    let n = delete_artifacts(pool, &keys).await?;
+    for (_, path) in &stale {
+        if let Err(e) = std::fs::remove_file(path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                // Best-effort: startup reconciliation repairs the rest.
+                tracing::warn!(error = %e, path, "orphan reclaim: file delete failed");
+            }
+        }
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

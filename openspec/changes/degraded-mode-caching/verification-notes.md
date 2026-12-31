@@ -441,3 +441,47 @@ Quality gate at 5.1: `cargo test` **215 passed / 0 failed / 1 ignored**
 (214 + 1 new; the new test stress-run **25× clean** post-fix);
 `cargo build` warnings **7** = baseline. No client changes ⇒ `npm test`
 not re-run.
+
+## Task 5.2 — Health-transition handling (completed 2026-12-31)
+
+Implementation (design Decision 6: freeze both maintenance lanes on an
+outage, resume on recovery):
+- **Fill freeze** (`warmset`): `resolve_source` split — `resolve_choice`
+  (catalog-only) + the reachability check at the call sites. The worker
+  now checks the resolved source's root health: **Degraded ⇒ the track
+  is re-queued, not consumed** (dedupe slot restored so a re-discovery
+  during the freeze still re-queues), worker yields 1 s between attempts
+  so a fully-degraded queue can't hot-spin. New `frozen` counter on
+  `FillStats` (status surface, 6.2).
+- **Eviction freeze** (`stream`): `StreamCache::with_freeze_roots`
+  (wired to the configured library roots in `main.rs`);
+  `enforce_pressure` returns early while any freeze root is Degraded —
+  evicting during an outage amputates the cached life raft. Scoped to
+  the cache's own roots (not a global "any degraded" query): more
+  accurate per-cache semantics **and** no cross-test leakage through the
+  shared state machine. Pressure re-triggers on recovery (next job
+  completion); legacy/registry-less caches keep an empty freeze list.
+- **Recovery** (`indexer` + `warmcache`): on the Degraded→Ok transition
+  `record_root_health` runs `warmcache::reclaim_fingerprint_orphans` —
+  registry rows whose `source_version` no longer matches **any** source
+  of the track (changed content) are reclaimed row+file, so the refill
+  warms the new version cleanly. Matching counts unavailable sources
+  (the catalog keeps history — a temporarily-gone file does not lose
+  its artifact: conservative by design). Discovery/change enqueueing at
+  recovery was already wired by the change's scan hooks (Decision 4);
+  the e2e confirms a *changed* file re-warms after recovery.
+
+Verification:
+- `stream::tests::eviction_freezes_while_a_root_is_degraded` —
+  healthy pressure evicts, degraded freezes over budget, recovery
+  resumes (state machine via `set_health_for_test`).
+- `warmset::tests::degraded_freeze_and_recovery_resume` — e2e through
+  **real transitions**: a chmod-000 root produces a genuine walk-error
+  Degraded state; the frozen track re-queues instead of warming; a
+  stale-fingerprint orphan (row+file) is reclaimed on the recovery scan;
+  the changed file re-warms in place with the new version; exactly one
+  artifact for the track at the end. Timing-sensitive: clean ×3.
+
+Quality gate at 5.2: `cargo test` **217 passed / 0 failed / 1 ignored**
+(215 + 2 new); `cargo build` warnings **7** = baseline. No client
+changes ⇒ `npm test` not re-run.

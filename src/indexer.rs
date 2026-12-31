@@ -313,6 +313,22 @@ async fn record_root_health(pool: &SqlitePool, root: &RootConfig, walk_errors: u
     if prev != new_state {
         tracing::info!(root = %key, from = ?prev, to = ?new_state, "root health transition");
     }
+    // Recovery (task 5.2, design Decision 6): a Degraded→Ok transition
+    // reclaims artifacts whose fingerprint no longer matches the
+    // catalog — the just-finished scan may have found changed content,
+    // and the stale artifact of a changed source yields to the refill
+    // warming the new version (discovery already enqueued it).
+    if prev == RootHealth::Degraded && new_state == RootHealth::Ok {
+        match crate::warmcache::reclaim_fingerprint_orphans(pool).await {
+            Ok(n) if n > 0 => {
+                tracing::info!(reclaimed = n, root = %key, "recovery: stale artifacts reclaimed")
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, root = %key, "recovery: orphan reclaim failed")
+            }
+        }
+    }
     if let Err(err) = sqlx::query(
         "INSERT INTO root_scan_state (root_path, last_ok_at, last_scan_at) VALUES (?, ?, ?) \
          ON CONFLICT(root_path) DO UPDATE SET \

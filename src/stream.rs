@@ -309,6 +309,11 @@ pub struct StreamCache {
     /// it and evicts down to it (hysteresis against boundary flapping).
     /// Default 100 = legacy cap semantics.
     watermark_pct: u32,
+    /// Roots whose Degraded health freezes this cache's eviction
+    /// (task 5.2, design Decision 6): evicting during an outage
+    /// amputates the cached life raft. Empty = never freeze (legacy
+    /// and registry-less caches).
+    freeze_roots: Vec<PathBuf>,
     /// Retention-scoring inputs (task 4.2): ranked eviction needs these
     /// **and** a registry; without either the cache falls back to LRU.
     retention: Option<(crate::config::CacheConfig, crate::config::SequencerConfig)>,
@@ -376,6 +381,7 @@ impl StreamCache {
             timeout_secs,
             registry: None,
             watermark_pct: 100,
+            freeze_roots: Vec::new(),
             retention: None,
         };
         cache.enforce_limit();
@@ -402,6 +408,15 @@ impl StreamCache {
     /// the watermark and evicts down to it. Default 100 (legacy).
     pub fn with_watermark(mut self, pct: u32) -> Self {
         self.watermark_pct = pct.clamp(1, 100);
+        self
+    }
+
+    /// Roots whose Degraded health freezes this cache's eviction
+    /// (task 5.2): the configured library roots. While any of them is
+    /// degraded, pressure eviction pauses — the cached set is the
+    /// life raft. Default empty (never freeze).
+    pub fn with_freeze_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.freeze_roots = roots;
         self
     }
 
@@ -726,6 +741,17 @@ impl StreamCache {
     ///
     /// Returns the evicted `(key, path)` pairs for registry mirroring.
     pub async fn enforce_pressure(&self) -> Vec<(String, PathBuf)> {
+        // Freeze (task 5.2, design Decision 6): while any of the cache's
+        // roots is degraded the cached set is the life raft — evicting
+        // during an outage amputates degraded-mode coverage. Pressure
+        // re-triggers on recovery (the next job completion).
+        if self
+            .freeze_roots
+            .iter()
+            .any(|r| crate::indexer::root_health(r).state == crate::indexer::RootHealth::Degraded)
+        {
+            return Vec::new();
+        }
         let threshold = self.max_bytes.saturating_mul(self.watermark_pct as u64) / 100;
         let (Some(pool), Some((cache_cfg, seq_cfg))) =
             (self.registry.clone(), self.retention.clone())
@@ -1682,6 +1708,46 @@ mod tests {
         assert_eq!(victims.len(), 1);
         assert!(!big.exists());
         assert!(small.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn eviction_freezes_while_a_root_is_degraded() {
+        // task 5.2 (design Decision 6): eviction is the life raft during
+        // an outage — frozen while any of the cache's roots is
+        // Degraded, resumed on recovery.
+        let dir = std::env::temp_dir().join(format!("locast-freeze-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::db::connect(dir.join("f.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cache = std::sync::Arc::new(
+            StreamCache::new(&dir, 100, 2, "opus", "ogg", 600)
+                .unwrap()
+                .with_registry(pool.clone())
+                .with_watermark(50)
+                .with_freeze_roots(vec![dir.join("music")]),
+        );
+        // Cap 100, watermark 50 ⇒ threshold 50; an 80B artifact is over.
+        let p = seed_artifact(&cache, &dir, "cold", 192, 80);
+
+        // Healthy: pressure evicts.
+        assert_eq!(cache.enforce_pressure().await.len(), 1);
+        assert!(!p.exists());
+
+        // Degraded: frozen even over budget.
+        seed_artifact(&cache, &dir, "cold", 192, 80);
+        crate::indexer::set_health_for_test(&dir.join("music"), crate::indexer::RootHealth::Degraded);
+        assert!(
+            cache.enforce_pressure().await.is_empty(),
+            "frozen: the cached set is the life raft"
+        );
+        assert!(p.exists());
+
+        // Recovery: resumes.
+        crate::indexer::set_health_for_test(&dir.join("music"), crate::indexer::RootHealth::Ok);
+        assert_eq!(cache.enforce_pressure().await.len(), 1);
+        assert!(!p.exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

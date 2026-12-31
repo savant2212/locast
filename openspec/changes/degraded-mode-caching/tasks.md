@@ -23,7 +23,7 @@
 ## 5. Degraded-mode planning
 
 - [x] 5.1 Sequencer playable-now filtering while a root is degraded: candidates restricted to tracks with a Ready default-rung artifact matching the catalogued fingerprint; preference machinery operates within the restricted set; unplayable upcoming entries replaced on refill; empty cached set yields an explicit degraded/empty queue state. Verify: e2e with a simulated degraded root — picks are cache-only, stale upcoming entries get replaced, empty cache produces the explicit state instead of retry loops.
-- [ ] 5.2 Health-transition handling: degraded freezes fill and eviction for that root; recovery resumes both (discoveries/changes enqueue for fill; orphaned artifacts reclaimed). Verify: integration test — transitions toggle maintenance activity, and a recovery scan re-queues changed files and reclaims orphans.
+- [x] 5.2 Health-transition handling: degraded freezes fill and eviction for that root; recovery resumes both (discoveries/changes enqueue for fill; orphaned artifacts reclaimed). Verify: integration test — transitions toggle maintenance activity, and a recovery scan re-queues changed files and reclaims orphans.
 
 ## 6. Configuration, visibility, docs
 
