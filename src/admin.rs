@@ -1839,7 +1839,7 @@ mod tests {
             watcher: crate::config::WatcherMode::Off,
             poll_interval_secs: 300,
         }];
-        crate::indexer::scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default()).await;
+        crate::indexer::scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default(), None).await;
 
         // Locate the auto-merged cluster track (the only one with 2 sources).
         let merged: (String,) = sqlx::query_as(
@@ -1896,7 +1896,7 @@ mod tests {
         set_override(&pool, &live.0, "never_auto_group").await.unwrap();
 
         // Rescan everything: no file changed, but the dedupe pass runs again.
-        crate::indexer::scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default()).await;
+        crate::indexer::scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default(), None).await;
 
         // Split persists: the moved source is still on the new track.
         let owner: (String,) = sqlx::query_as("SELECT track_id FROM file_sources WHERE id = ?")
