@@ -321,3 +321,62 @@ Quality gate at 4.1: `cargo test` **209 passed / 0 failed / 1 ignored**
 (204 + 5 new); `cargo build` warnings **7** = baseline (staged module
 covered by the file-level allow). No client changes ⇒ `npm test` not
 re-run.
+
+## Task 4.2 — Pressure-driven ranked eviction (completed 2026-12-31)
+
+Implementation (design Decision 5) — replaces the read-LRU as the
+production eviction policy:
+- **`StreamCache::enforce_pressure()`** (async, `pub`): triggers when warm
+  bytes exceed the **watermark** (`watermark_pct`% of `max_bytes`) and
+  evicts **ascending retention score** until back under the watermark —
+  the watermark↔cap gap is the hysteresis that prevents boundary
+  flapping. Phases: queue-pin query (`SELECT DISTINCT track_id FROM
+  queue_items`, any user/state) → sync snapshot of track groups under the
+  entries lock → async scoring via `retention::score_tracks` → ordered
+  all-or-nothing group eviction → file/entry removal outside the lock.
+- **Hard pins (track granularity):** any user's queue membership, a live
+  serve refcount, or an in-flight (Pending) job pins the **whole track**
+  regardless of score. Foreign (unparseable-key) artifacts form their own
+  groups and score 0 — they yield first under real pressure.
+- **Unit eviction:** all-or-nothing marking — a claim slipping in
+  mid-group restores the already-marked members (`set_status(Ready)`;
+  safe because Evicting blocks new claims, so refcounts are frozen).
+- **Tie-break:** equal scores evict the larger track first (reclaim space
+  faster), then id (determinism).
+- **Fallback:** registry-less or retention-less caches (and any DB
+  failure in the pin/score queries) fall back to the legacy LRU at the
+  same threshold — the budget is always honored.
+- **Split:** old `enforce_limit` body became `enforce_lru(threshold)`;
+  `enforce_limit()` (LRU @ 100%) remains for constructor adoption and
+  legacy tests; job completion now calls `enforce_pressure().await`;
+  main.rs wires `.with_watermark(cfg.cache.watermark_pct)` +
+  `.with_retention(cfg.cache, cfg.sequencer)` and runs a startup
+  enforcement pass after `reconcile_registry` (restart into an
+  over-watermark cache trims immediately).
+
+Verification — 5 new tests (`stream::tests::ranked_*`), all pass:
+- score ordering (cold < hot < fresh) + **stops at the watermark** (800 ≤
+  900, doesn't chase the cap) + re-run under the watermark evicts
+  nothing (hysteresis stability);
+- triggers **above the cap-free watermark** (950 total: over the 90%
+  threshold, under the 1000B cap — legacy LRU would idle) and stops with
+  headroom;
+- pins: queued track (queue_items row), streamed track (live claim),
+  in-flight track (Pending sibling on the same track) all survive despite
+  being the three coldest; only the unpinned mid-score victim goes;
+- **per-track unit:** a two-rung track's artifacts leave together (2
+  victims, entry count and total size confirm);
+- **tie-break:** equal scores evict the larger artifact first.
+
+One implementation bug caught by the tests: the group snapshot never
+incremented `Group.bytes` (evicted-everything until the first draft
+fix) — the tests earned their keep immediately.
+
+**Boot smoke** (temp config, port 18098, real instance untouched): fresh
+DB, two fixtures, `cache_max_mb = 1` — startup enforcement no-ops under
+budget, scan + fill trickle warm both tracks at rung 192 with the ranked
+path running (early-return) on every job completion; clean shutdown.
+
+Quality gate at 4.2: `cargo test` **214 passed / 0 failed / 1 ignored**
+(209 + 5 new); `cargo build` warnings **7** = baseline. No client
+changes ⇒ `npm test` not re-run.

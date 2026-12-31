@@ -18,7 +18,7 @@
 ## 4. Eviction and scoring
 
 - [x] 4.1 Retention score: recency of library addition (decayed window) + decayed cross-user listening heat (completed plays and likes positive, early skips mildly negative; reuse the ~30-day half-life convention) + grace floor for recently warmed, never-played tracks; weights configurable. Verify: unit test over synthetic tracks — ordering matches newness+heat expectations, newborn floor applies, weight changes shift ordering.
-- [ ] 4.2 Pressure-driven ranked eviction: when warm bytes exceed the watermark, evict ascending score until under it; hard-pin queue membership, active streams, and in-flight jobs; per-track granularity; larger-artifact-first tie-break. Verify: unit test — synthetic over-budget cache evicts in score order down to the watermark, pins survive, a track's artifacts leave as a unit, and boundary hysteresis prevents flapping.
+- [x] 4.2 Pressure-driven ranked eviction: when warm bytes exceed the watermark, evict ascending score until under it; hard-pin queue membership, active streams, and in-flight jobs; per-track granularity; larger-artifact-first tie-break. Verify: unit test — synthetic over-budget cache evicts in score order down to the watermark, pins survive, a track's artifacts leave as a unit, and boundary hysteresis prevents flapping.
 
 ## 5. Degraded-mode planning
 

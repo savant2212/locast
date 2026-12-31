@@ -304,6 +304,14 @@ pub struct StreamCache {
     /// successful warm jobs insert rows, evictions delete them, serves touch
     /// `last_served_at`. Caches built without it behave exactly as before.
     registry: Option<SqlitePool>,
+    /// Eviction watermark, percent of `max_bytes` (change:
+    /// degraded-mode-caching, task 4.2): pressure eviction triggers above
+    /// it and evicts down to it (hysteresis against boundary flapping).
+    /// Default 100 = legacy cap semantics.
+    watermark_pct: u32,
+    /// Retention-scoring inputs (task 4.2): ranked eviction needs these
+    /// **and** a registry; without either the cache falls back to LRU.
+    retention: Option<(crate::config::CacheConfig, crate::config::SequencerConfig)>,
 }
 
 impl StreamCache {
@@ -367,6 +375,8 @@ impl StreamCache {
             ext,
             timeout_secs,
             registry: None,
+            watermark_pct: 100,
+            retention: None,
         };
         cache.enforce_limit();
         Ok(cache)
@@ -384,6 +394,27 @@ impl StreamCache {
     /// default is 1.
     pub fn with_fill_lane(mut self, concurrency: usize) -> Self {
         self.fill_sem = Semaphore::new(concurrency.max(1));
+        self
+    }
+
+    /// Eviction watermark in percent of the byte cap (task 4.2):
+    /// `cache.watermark_pct`. Ranked pressure eviction triggers above
+    /// the watermark and evicts down to it. Default 100 (legacy).
+    pub fn with_watermark(mut self, pct: u32) -> Self {
+        self.watermark_pct = pct.clamp(1, 100);
+        self
+    }
+
+    /// Retention-scoring inputs (task 4.2): `[cache]` weights + grace
+    /// window and the `[sequencer]` signal conventions. Ranked eviction
+    /// additionally requires a registry (queue pins + scores); without
+    /// either, the cache falls back to LRU.
+    pub fn with_retention(
+        mut self,
+        cache_cfg: crate::config::CacheConfig,
+        seq_cfg: crate::config::SequencerConfig,
+    ) -> Self {
+        self.retention = Some((cache_cfg, seq_cfg));
         self
     }
 
@@ -591,7 +622,9 @@ impl StreamCache {
                     size,
                 });
                 entry.touch();
-                let victims = self.enforce_limit();
+                // Pressure enforcement (task 4.2): ranked eviction when
+                // configured, LRU otherwise.
+                let victims = self.enforce_pressure().await;
                 self.record_warm(&key, &source, quality, &final_path, size as i64, &victims)
                     .await;
             }
@@ -616,13 +649,13 @@ impl StreamCache {
     }
 
     /// Refcounted LRU eviction: least-recently-accessed Ready entries with
-    /// refcount 0 are deleted until the total size fits the cap. In-flight
-    /// and actively-served files are never touched.
+    /// refcount 0 are deleted until the total size fits `threshold`.
+    /// In-flight and actively-served files are never touched.
     ///
     /// Returns the evicted `(key, path)` pairs so the caller can mirror the
     /// deletion in the artifact registry (Decision 2). Registry-less caches
     /// simply ignore the return value.
-    fn enforce_limit(&self) -> Vec<(String, PathBuf)> {
+    fn enforce_lru(&self, threshold: u64) -> Vec<(String, PathBuf)> {
         let victims: Vec<(String, PathBuf)> = {
             let entries = self.entries.lock().unwrap();
             let mut total: u64 = 0;
@@ -642,14 +675,14 @@ impl StreamCache {
                     }
                 }
             }
-            if total <= self.max_bytes {
+            if total <= threshold {
                 return Vec::new();
             }
             // LRU: least recently accessed first.
             candidates.sort_by_key(|(la, ..)| *la);
             let mut victims = Vec::new();
             for (_, key, path, size, entry) in candidates {
-                if total <= self.max_bytes {
+                if total <= threshold {
                     break;
                 }
                 if !entry.mark_evicting() {
@@ -665,6 +698,167 @@ impl StreamCache {
                 tracing::warn!(error = %e, path = %path.display(), "cache eviction delete failed");
             }
             self.entries.lock().unwrap().remove(key);
+        }
+        victims
+    }
+
+    /// Legacy cap enforcement at 100% of `max_bytes` (constructor
+    /// adoption-time cleanup and the registry-less fallback).
+    fn enforce_limit(&self) -> Vec<(String, PathBuf)> {
+        self.enforce_lru(self.max_bytes)
+    }
+
+    /// Pressure-driven ranked eviction (change: degraded-mode-caching,
+    /// task 4.2, design Decision 5): when warm bytes exceed the
+    /// **watermark** (percent of `max_bytes`), evict **ascending retention
+    /// score** until back under the watermark — the gap between watermark
+    /// and cap is the hysteresis that prevents boundary flapping.
+    ///
+    /// - **Per-track granularity:** a track's artifacts leave as a unit
+    ///   (all-or-nothing marking; a claim slipping in mid-group restores
+    ///   the already-marked members).
+    /// - **Hard pins:** any user's queue membership, a live serve refcount,
+    ///   or an in-flight job pins the whole track regardless of score.
+    /// - **Tie-break:** equal scores evict the larger track first
+    ///   (reclaim space faster), then the id (determinism).
+    /// - **Fallback:** without registry+retention config (or on any DB
+    ///   failure), plain LRU at the same watermark threshold.
+    ///
+    /// Returns the evicted `(key, path)` pairs for registry mirroring.
+    pub async fn enforce_pressure(&self) -> Vec<(String, PathBuf)> {
+        let threshold = self.max_bytes.saturating_mul(self.watermark_pct as u64) / 100;
+        let (Some(pool), Some((cache_cfg, seq_cfg))) =
+            (self.registry.clone(), self.retention.clone())
+        else {
+            return self.enforce_lru(threshold);
+        };
+
+        // Queue membership pins: any user, any state (playing/upcoming).
+        let queued: HashSet<String> =
+            match sqlx::query_as::<_, (String,)>("SELECT DISTINCT track_id FROM queue_items")
+                .fetch_all(&pool)
+                .await
+            {
+                Ok(rows) => rows.into_iter().map(|(id,)| id).collect(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "eviction: queue-pin query failed; LRU fallback");
+                    return self.enforce_lru(threshold);
+                }
+            };
+
+        // Snapshot: total bytes + unpinned track groups (sync, entries lock).
+        struct Group {
+            id: String,
+            bytes: u64,
+            members: Vec<(String, PathBuf, u64, Arc<Entry>)>,
+        }
+        let mut total: u64 = 0;
+        let mut groups: HashMap<String, Group> = HashMap::new();
+        let mut pinned: HashSet<String> = HashSet::new();
+        {
+            let entries = self.entries.lock().unwrap();
+            for (key, entry) in entries.iter() {
+                // Unparseable (foreign) keys form their own group; they
+                // score 0 and yield first under real pressure.
+                let gid = crate::warmcache::parse_key(key)
+                    .map(|(t, _, _)| t)
+                    .unwrap_or_else(|| key.clone());
+                let inner = entry.state.lock().unwrap();
+                match &inner.status {
+                    Status::Ready { path, size } => {
+                        total += *size;
+                        if inner.refcount > 0 {
+                            // Live serve: pins the whole track.
+                            pinned.insert(gid);
+                        } else {
+                            let g = groups.entry(gid.clone()).or_insert_with(|| Group {
+                                id: gid.clone(),
+                                bytes: 0,
+                                members: Vec::new(),
+                            });
+                            g.bytes += *size;
+                            g.members
+                                .push((key.clone(), path.clone(), *size, Arc::clone(entry)));
+                        }
+                    }
+                    // Pending (in-flight) or transient: pins the track.
+                    _ => {
+                        pinned.insert(gid);
+                    }
+                }
+            }
+        }
+        if total <= threshold {
+            return Vec::new();
+        }
+        groups.retain(|gid, _| !pinned.contains(gid) && !queued.contains(gid));
+        let mut candidates: Vec<Group> = groups.into_values().collect();
+        if candidates.is_empty() {
+            return Vec::new(); // everything pinned
+        }
+
+        // Score (async, lock-free).
+        let ids: Vec<String> = candidates.iter().map(|g| g.id.clone()).collect();
+        let params =
+            crate::retention::ScoreParams::new(&cache_cfg, &seq_cfg, crate::auth::now_ms_public());
+        let scores = match crate::retention::score_tracks(&pool, &ids, &params).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "eviction: scoring failed; LRU fallback");
+                return self.enforce_lru(threshold);
+            }
+        };
+        let score_of: HashMap<String, f64> =
+            scores.into_iter().map(|s| (s.track_id, s.score)).collect();
+
+        // Ascending score; ties: larger track first, then id.
+        candidates.sort_by(|a, b| {
+            let sa = score_of.get(&a.id).copied().unwrap_or(0.0);
+            let sb = score_of.get(&b.id).copied().unwrap_or(0.0);
+            sa.partial_cmp(&sb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.bytes.cmp(&a.bytes))
+                .then(a.id.cmp(&b.id))
+        });
+
+        // Evict groups until back under the threshold. All-or-nothing
+        // marking: a claim slipping in mid-group restores the members
+        // already marked (the track leaves as a unit or not at all).
+        let mut victims: Vec<(String, PathBuf)> = Vec::new();
+        let mut remaining = total;
+        'outer: for g in &candidates {
+            if remaining <= threshold {
+                break;
+            }
+            let mut marked: Vec<(String, PathBuf, u64, Arc<Entry>)> = Vec::new();
+            for (key, path, size, entry) in &g.members {
+                if entry.mark_evicting() {
+                    marked.push((key.clone(), path.clone(), *size, Arc::clone(entry)));
+                } else {
+                    for (_, p, s, e) in marked {
+                        e.set_status(Status::Ready { path: p, size: s });
+                    }
+                    continue 'outer;
+                }
+            }
+            remaining = remaining.saturating_sub(g.bytes);
+            victims.extend(marked.into_iter().map(|(k, p, _, _)| (k, p)));
+        }
+
+        // Apply outside the entries lock (never held across fs I/O).
+        for (key, path) in &victims {
+            if let Err(e) = std::fs::remove_file(path) {
+                tracing::warn!(error = %e, path = %path.display(), "cache eviction delete failed");
+            }
+            self.entries.lock().unwrap().remove(key);
+        }
+        if !victims.is_empty() {
+            tracing::info!(
+                victims = victims.len(),
+                remaining,
+                threshold,
+                "ranked eviction: warm set back under the watermark"
+            );
         }
         victims
     }
@@ -1273,6 +1467,221 @@ mod tests {
         assert!(p.exists(), "never delete an active stream");
         assert_eq!(cache.entry_count(), 1);
         drop(_active);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ------------------------------------------------ ranked eviction
+
+    /// Fixture for ranked eviction (task 4.2): registry + watermark +
+    /// retention config over a temp cache dir. Track ids are plain
+    /// strings — the cache-key grammar accepts any non-empty track
+    /// segment, and the scorer treats unknown ids as 0.
+    async fn ranked_fixture(
+        max_bytes: u64,
+        watermark: u32,
+    ) -> (PathBuf, SqlitePool, Arc<StreamCache>, String) {
+        let dir = std::env::temp_dir().join(format!("locast-ranked-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::db::connect(dir.join("e.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let user = crate::auth::create_user(&pool, "evict-user", "user")
+            .await
+            .unwrap();
+        let cfg = crate::config::Config::default();
+        let cache = Arc::new(
+            StreamCache::new(&dir, max_bytes, 2, "opus", "ogg", 600)
+                .unwrap()
+                .with_registry(pool.clone())
+                .with_watermark(watermark)
+                .with_retention(cfg.cache, cfg.sequencer),
+        );
+        (dir, pool, cache, user)
+    }
+
+    /// Seed one track's catalog signal: library addition `age_days` ago
+    /// plus `completed` fresh completed plays. No registry rows — the
+    /// grace floor keys off `warmed_at` and must not interfere here.
+    async fn seed_score_track(
+        pool: &SqlitePool,
+        user: &str,
+        track: &str,
+        age_days: i64,
+        completed: usize,
+    ) {
+        let now = crate::auth::now_ms_public();
+        sqlx::query(
+            "INSERT INTO logical_tracks (id, artist, album, title, genre, created_at, updated_at) \
+             VALUES (?, 'A', 'Al', 'T', 'Rock', 0, 0)",
+        )
+        .bind(track)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO file_sources (id, track_id, root_path, rel_path, format, encoding, \
+             bitrate, size_bytes, mtime, fingerprint, duration_ms, added_at) \
+             VALUES (?, ?, '/r', ?, 'flac', 'flac', 0, 1000, 0, 'fp', 60000, ?)",
+        )
+        .bind(format!("src-{track}"))
+        .bind(track)
+        .bind(format!("f-{track}.flac")) // unique per (root_path, rel_path)
+        .bind(now - age_days * 86_400_000)
+        .execute(pool)
+        .await
+        .unwrap();
+        for _ in 0..completed {
+            sqlx::query(
+                "INSERT INTO play_history (id, user_id, track_id, kind, event_ts) \
+                 VALUES (?, ?, ?, 'completed', ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(user)
+            .bind(track)
+            .bind(now)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    /// Seed a Ready artifact (file + entry) for `track` at `rung`.
+    fn seed_artifact(cache: &StreamCache, dir: &Path, track: &str, rung: u32, size: u64) -> PathBuf {
+        let key = StreamCache::key(track, rung, &"ab".repeat(32));
+        let p = dir.join(format!("{key}.ogg"));
+        std::fs::write(&p, vec![0u8; size as usize]).unwrap();
+        cache.insert_ready_entry(&key, p.clone(), size, 100);
+        p
+    }
+
+    #[tokio::test]
+    async fn ranked_eviction_follows_scores_and_stops_at_watermark() {
+        // Cap 1000, watermark 90 ⇒ threshold 900. Three 400B tracks,
+        // total 1200. Scores: cold (400d, no history) ≈ 0.05 < hot (3
+        // fresh completions) ≈ 0.6 < fresh (1d) ≈ 0.99.
+        let (dir, pool, cache, user) = ranked_fixture(1000, 90).await;
+        seed_score_track(&pool, &user, "cold", 400, 0).await;
+        seed_score_track(&pool, &user, "hot", 400, 3).await;
+        seed_score_track(&pool, &user, "fresh", 1, 0).await;
+        let cold = seed_artifact(&cache, &dir, "cold", 192, 400);
+        let hot = seed_artifact(&cache, &dir, "hot", 192, 400);
+        let fresh = seed_artifact(&cache, &dir, "fresh", 192, 400);
+
+        let victims = cache.enforce_pressure().await;
+        assert_eq!(victims.len(), 1, "only the lowest score goes");
+        assert!(!cold.exists(), "cold evicted");
+        assert!(hot.exists() && fresh.exists(), "higher scores survive");
+        assert_eq!(cache.total_size(), 800, "800 ≤ 900: stop, don't chase the cap");
+
+        // Hysteresis: re-running under the watermark evicts nothing.
+        assert!(cache.enforce_pressure().await.is_empty());
+        assert!(hot.exists() && fresh.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ranked_eviction_triggers_at_watermark_not_cap() {
+        // Total 950: over the 90% watermark, under the 1000B cap. Legacy
+        // LRU-at-cap would idle; pressure eviction must act — and stop
+        // with headroom below the watermark.
+        let (dir, pool, cache, user) = ranked_fixture(1000, 90).await;
+        seed_score_track(&pool, &user, "cold", 400, 0).await;
+        seed_score_track(&pool, &user, "hot", 400, 3).await;
+        seed_score_track(&pool, &user, "fresh", 1, 0).await;
+        let cold = seed_artifact(&cache, &dir, "cold", 192, 100);
+        let _hot = seed_artifact(&cache, &dir, "hot", 192, 400);
+        let _fresh = seed_artifact(&cache, &dir, "fresh", 192, 450);
+
+        let victims = cache.enforce_pressure().await;
+        assert_eq!(victims.len(), 1);
+        assert!(!cold.exists());
+        assert_eq!(cache.total_size(), 850, "headroom under the watermark");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ranked_eviction_pins_queued_streamed_and_inflight_tracks() {
+        // Cap 500, watermark 90 ⇒ 450. The three coldest tracks are all
+        // pinned (queue membership / live stream / in-flight job); the
+        // mid-score victim is the only candidate.
+        let (dir, pool, cache, user) = ranked_fixture(500, 90).await;
+        for t in ["queued", "streamed", "inflight"] {
+            seed_score_track(&pool, &user, t, 800, 0).await;
+        }
+        seed_score_track(&pool, &user, "victim", 100, 0).await;
+        let q = seed_artifact(&cache, &dir, "queued", 192, 100);
+        let s = seed_artifact(&cache, &dir, "streamed", 192, 100);
+        let i = seed_artifact(&cache, &dir, "inflight", 192, 100);
+        let v = seed_artifact(&cache, &dir, "victim", 192, 200);
+
+        // Pin 1: queue membership (any user, upcoming).
+        sqlx::query(
+            "INSERT INTO queue_items (id, user_id, track_id, position, state, created_at) \
+             VALUES (?, ?, 'queued', 1, 'upcoming', 0)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Pin 2: live serve refcount.
+        let streamed_key = StreamCache::key("streamed", 192, &"ab".repeat(32));
+        let _ticket = cache.claim_for_test(&streamed_key).expect("claim");
+        // Pin 3: in-flight job — a Pending sibling on the same track.
+        let pending_key = StreamCache::key("inflight", 64, &"ab".repeat(32));
+        cache
+            .entries
+            .lock()
+            .unwrap()
+            .insert(pending_key, Entry::pending());
+
+        let victims = cache.enforce_pressure().await;
+        assert_eq!(victims.len(), 1, "only the unpinned candidate goes");
+        assert!(!v.exists());
+        assert!(
+            q.exists() && s.exists() && i.exists(),
+            "pins survive regardless of score"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ranked_eviction_removes_track_artifacts_as_a_unit() {
+        // Cap 800, watermark 90 ⇒ 720. A two-rung track (600B total,
+        // cold) leaves as a unit; the hot 300B track survives.
+        let (dir, pool, cache, user) = ranked_fixture(800, 90).await;
+        seed_score_track(&pool, &user, "tworung", 400, 0).await;
+        seed_score_track(&pool, &user, "hot", 400, 3).await;
+        let a = seed_artifact(&cache, &dir, "tworung", 64, 300);
+        let b = seed_artifact(&cache, &dir, "tworung", 192, 300);
+        let hot = seed_artifact(&cache, &dir, "hot", 192, 300);
+
+        let victims = cache.enforce_pressure().await;
+        assert_eq!(victims.len(), 2, "both rungs leave together");
+        assert!(!a.exists() && !b.exists());
+        assert!(hot.exists());
+        assert_eq!(cache.entry_count(), 1);
+        assert_eq!(cache.total_size(), 300);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ranked_eviction_tie_breaks_larger_first() {
+        // Equal scores (same added_at, no history): the 400B track goes
+        // before the 200B one — reclaim space faster.
+        let (dir, pool, cache, user) = ranked_fixture(800, 90).await;
+        seed_score_track(&pool, &user, "big", 400, 0).await;
+        seed_score_track(&pool, &user, "small", 400, 0).await;
+        seed_score_track(&pool, &user, "hot", 400, 3).await;
+        let big = seed_artifact(&cache, &dir, "big", 192, 400);
+        let small = seed_artifact(&cache, &dir, "small", 192, 200);
+        let _hot = seed_artifact(&cache, &dir, "hot", 192, 300);
+
+        // Total 900 > 720: evict big (400) ⇒ 500 ≤ 720, small stays.
+        let victims = cache.enforce_pressure().await;
+        assert_eq!(victims.len(), 1);
+        assert!(!big.exists());
+        assert!(small.exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

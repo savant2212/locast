@@ -696,11 +696,16 @@ async fn main() -> anyhow::Result<()> {
         )
         .map_err(|e| anyhow::anyhow!("transcode cache {}: {e}", cfg.transcode.cache_dir.display()))?
         .with_registry(pool.clone())
-        .with_fill_lane(cfg.cache.fill_concurrency.max(1)),
+        .with_fill_lane(cfg.cache.fill_concurrency.max(1))
+        .with_watermark(cfg.cache.watermark_pct)
+        .with_retention(cfg.cache.clone(), cfg.sequencer.clone()),
     );
     // Registry reconciliation (change: degraded-mode-caching, Decision 2):
     // adopt unregistered artifacts, drop dead rows, sweep orphans.
     stream_cache.reconcile_registry().await;
+    // Pressure enforcement on the adopted set (task 4.2): a restart into
+    // an over-watermark cache trims by retention score immediately.
+    stream_cache.enforce_pressure().await;
     let fill = std::sync::Arc::new(warmset::FillService::new(
         pool.clone(),
         std::sync::Arc::clone(&stream_cache),
