@@ -70,3 +70,39 @@ Quality gate at 1.1+1.2: `cargo test` **193 passed / 0 failed / 1 ignored** (bas
 two staged warmcache helpers are `allow(dead_code)`; the unused `Path` import was dropped).
 
 Existing stream tests pass unmodified — registry-less caches are behavior-identical.
+
+## Task 2.1 — Cache-first serving path (completed 2026-12-31)
+
+Implementation (design Decision 1, strict rung semantics):
+- `StreamError::Unavailable` + mapping: **503 SERVICE_UNAVAILABLE** with the reason in the
+  JSON body (WARN-logged); 404 remains reserved for unknown/tombstoned tracks and
+  "no playable source per catalog state" — including during an outage.
+- `StreamCache::try_claim_ready(key)`: atomic claim of a Ready artifact **without source
+  access**; `None` on any miss (no entry / in-flight / evicting / failed); never starts a job.
+- `serve()` reordered: catalog-only resolution (active check → `preferred_source` → key
+  computed from DB-field hashes; `sources_for_tracks` verified to be pure DB string
+  comparison, no fs) → **cache-first claim** (serves with unchanged Range semantics, no
+  mount touch) → miss: `abs_path.is_file()` ⇒ transcode as before; not a file ⇒ **503
+  retryable**. The old "source file missing" 404 is gone — a missing file under an
+  unreachable root is transient, not final.
+- Response assembly extracted into `serve_artifact(...)` shared by both paths — wire
+  semantics (200/206/416, Content-Range, no-store) identical on cache hit and transcode.
+- `note_served` now fires on both paths.
+
+Verification — three new e2e tests (mount-down simulated by renaming the test root dir;
+catalog rows untouched, exactly the outage shape):
+- `cached_track_serves_while_source_unreachable`: warm 192 → cut mount → full **200** from
+  cache + Range **206** with exact `Content-Range` → `jobs_started` unchanged (no source
+  access, no new transcode).
+- `outage_miss_is_retryable_not_absent`: cut mount before any warm → default-rung request
+  **503** (not 404); catalog row still available (track known); unknown track still **404**;
+  remount → recovery transcodes **200** (normal operation unchanged).
+- `outage_strict_rung_no_substitution`: warm 192 → cut mount → request **64** → **503**,
+  never a silent 192 substitution.
+- Existing stream suite passes **unmodified** (22/22 incl. `not_found_and_unplayable_tracks`
+  — its 404s are catalog-state based, which the design keeps).
+
+Full-suite note: one run showed a single flake in `queue::tests::stale_and_double_advance_
+are_rejected` (advance-staleness timing; queue.rs untouched by this change). Not
+reproducible: 1 isolated rerun + 3 consecutive full runs green. Suite at 2.1:
+**196 passed / 0 failed / 1 ignored** (193 + 3 new); warnings **7** = baseline.

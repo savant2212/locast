@@ -16,6 +16,10 @@
 //! - **single-flight per key**: concurrent requests for an in-progress key
 //!   join the same job (watch-channel epochs); failures are never cached
 //!   (the next request retries);
+//! - **cache-first serving** (change: degraded-mode-caching, Decision 1):
+//!   the cache key is resolved from catalog data alone, so a Ready artifact
+//!   serves during a library outage with no source access; a miss whose
+//!   source is unreachable is a retryable 503, never a 404;
 //! - **refcounted LRU eviction** (by size cap, least-recently-accessed
 //!   first) never deletes an active stream (refcount > 0 or in-flight);
 //! - the completed file is served with exact `Content-Length`,
@@ -98,6 +102,10 @@ pub enum StreamError {
     NotFound(String),
     /// ffmpeg transcode failure (error surface refined by task 5.4).
     Transcode(String),
+    /// Source unreachable right now (library outage): retryable, never
+    /// final — the track is known, the mount is just absent (change:
+    /// degraded-mode-caching, design Decision 1).
+    Unavailable(String),
     Internal(String),
 }
 
@@ -106,6 +114,7 @@ impl std::fmt::Display for StreamError {
         match self {
             StreamError::NotFound(m) => write!(f, "{m}"),
             StreamError::Transcode(m) => write!(f, "transcode failed: {m}"),
+            StreamError::Unavailable(m) => write!(f, "{m}"),
             StreamError::Internal(m) => write!(f, "{m}"),
         }
     }
@@ -363,6 +372,16 @@ impl StreamCache {
     /// Number of live cache entries (Ready + in-flight).
     pub fn entry_count(&self) -> usize {
         self.entries.lock().unwrap().len()
+    }
+
+    /// Cache-first probe (change: degraded-mode-caching, Decision 1): claim
+    /// a Ready artifact atomically **without touching its source**. Returns
+    /// `None` on any miss (no entry, in-flight, evicting, failed) — the
+    /// caller then follows the source-dependent path. Never starts a job.
+    pub fn try_claim_ready(&self, key: &str) -> Option<(ServeTicket, PathBuf, u64)> {
+        let entry = self.entries.lock().unwrap().get(key).cloned()?;
+        let (path, size) = entry.claim()?;
+        Some((ServeTicket::new(&entry), path, size))
     }
 
     /// Get the cache entry for `key`, starting (or joining) the transcode
@@ -899,6 +918,11 @@ pub async fn stream_handler(
             res
         }
         Err(StreamError::NotFound(msg)) => error_response(StatusCode::NOT_FOUND, &msg),
+        Err(e @ StreamError::Unavailable(_)) => {
+            // Retryable by contract (Decision 1): clients skip and advance.
+            tracing::warn!(error = %e, track_id, "stream source unreachable");
+            error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string())
+        }
         Err(e @ StreamError::Transcode(_)) => {
             tracing::warn!(error = %e, track_id, "stream transcode failed");
             error_response(StatusCode::BAD_GATEWAY, &e.to_string())
@@ -1002,18 +1026,15 @@ async fn serve(
         })?
         .clone();
     let abs_path = Path::new(&chosen.root_path).join(&chosen.rel_path);
-    if !abs_path.is_file() {
-        return Err(StreamError::NotFound(format!(
-            "source file missing for track {track_id}: {}",
-            abs_path.display()
-        )));
-    }
 
     // Quality: known rung → that rung; unknown/absent → default.
     let quality = state
         .config
         .quality
         .select_level(quality_param.and_then(|s| s.parse().ok()));
+    // The cache key is computable from **catalog data alone** (Decision 1):
+    // `source_version` is a SHA-256 over DB fields, so key resolution never
+    // touches the mount.
     let version = source_version(&chosen);
     let key = StreamCache::key(track_id, quality, &version);
     let source = SourceChoice {
@@ -1021,6 +1042,25 @@ async fn serve(
         abs_path,
         source_version: version,
     };
+
+    // Cache-first: a Ready artifact serves immediately — no source access,
+    // Range semantics unchanged. During an outage this is the normal path
+    // for the warmed default rung. Strict rung semantics (Decision 1): a
+    // cached artifact at a *different* rung never substitutes.
+    if let Some((ticket, path, size)) = state.stream_cache.try_claim_ready(&key) {
+        state.stream_cache.note_served(&key).await;
+        return serve_artifact(state, ticket, path, size, range_header).await;
+    }
+
+    // Miss: only a reachable source can produce an artifact. An unreachable
+    // source is transient (library root offline) → retryable 503, never 404:
+    // the track is known to the system, the source is just absent right now.
+    if !source.abs_path.is_file() {
+        return Err(StreamError::Unavailable(format!(
+            "source unreachable for track {track_id}: {}",
+            source.abs_path.display()
+        )));
+    }
 
     let (ticket, path, size) = state
         .stream_cache
@@ -1030,10 +1070,23 @@ async fn serve(
     // Registry freshness (Decision 2): best-effort, never fails a stream.
     state.stream_cache.note_served(&key).await;
 
+    serve_artifact(state, ticket, path, size, range_header).await
+}
+
+/// Range/seek decision + response assembly for a claimed artifact — shared
+/// by the cache-first hit path and the on-demand transcode path, so wire
+/// semantics are identical on both (Decision 1).
+async fn serve_artifact(
+    state: &crate::AppState,
+    ticket: ServeTicket,
+    path: PathBuf,
+    size: u64,
+    range_header: Option<&str>,
+) -> Result<Response, StreamError> {
     // Range/seek (task 5.3): single `bytes=` ranges → 206 with exact
     // Content-Range; unsatisfiable → 416; anything else → full 200. A
     // range request that arrived during production already waited on the
-    // in-flight job above (single-flight).
+    // in-flight job (single-flight).
     let (status, start, length, content_range) = match decide_range(range_header, size) {
         RangeDecision::Full => (StatusCode::OK, 0u64, size, None),
         RangeDecision::Range(start, end) => (
@@ -1838,5 +1891,91 @@ mod tests {
         assert!(!fo.exists(), "orphaned artifact (track gone) removed");
         assert!(foreign.exists(), "foreign file left alone");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ------------------------------------------------ cache-first (2.1)
+
+    #[tokio::test]
+    async fn cached_track_serves_while_source_unreachable() {
+        let c = ctx(10_000, 3).await;
+        // Warm the default rung with a real transcode.
+        let (status, _, body) = get_stream(&c, "/api/stream/t1?quality=192").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
+        let jobs_after_warm = c.cache.jobs_started();
+
+        // Make the library root unreachable (mount-down simulation): the
+        // catalog rows stay put, the filesystem path disappears.
+        std::fs::rename(c.dir.join("music"), c.dir.join("music-gone")).unwrap();
+
+        // The cached artifact serves with no source access: full 200 …
+        let (status, _, body) = get_stream(&c, "/api/stream/t1?quality=192").await;
+        assert_eq!(status, StatusCode::OK, "cache hit serves during outage");
+        assert!(!body.is_empty());
+        // … and Range/seek semantics are unchanged (206 + exact range).
+        let (status, headers, body) =
+            get_stream_range(&c, "/api/stream/t1?quality=192", Some("bytes=0-99")).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body.len(), 100);
+        let cr = headers
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(cr.starts_with("bytes 0-99/"), "exact Content-Range: {cr}");
+        assert_eq!(
+            c.cache.jobs_started(),
+            jobs_after_warm,
+            "serving from cache starts no transcode job"
+        );
+
+        std::fs::rename(c.dir.join("music-gone"), c.dir.join("music")).ok();
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn outage_miss_is_retryable_not_absent() {
+        let c = ctx(10_000, 3).await;
+        // Root unreachable from the start: no artifact was ever produced.
+        std::fs::rename(c.dir.join("music"), c.dir.join("music-gone")).unwrap();
+
+        // Miss + unreachable source → retryable 503, not 404 …
+        let (status, _, _) = get_stream(&c, "/api/stream/t1").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        // … and the track remains known to the system (catalog untouched).
+        let known: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM file_sources WHERE track_id = 't1' AND unavailable_at IS NULL",
+        )
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+        assert_eq!(known.0, 1);
+        // 404 stays reserved for unknown tracks — during an outage too.
+        let (status, _, _) = get_stream(&c, "/api/stream/nope").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Recovery: the mount returns → serving proceeds as before.
+        std::fs::rename(c.dir.join("music-gone"), c.dir.join("music")).unwrap();
+        let (status, _, body) = get_stream(&c, "/api/stream/t1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn outage_strict_rung_no_substitution() {
+        let c = ctx(10_000, 3).await;
+        // Warm the default rung (192) …
+        let (status, _, _) = get_stream(&c, "/api/stream/t1?quality=192").await;
+        assert_eq!(status, StatusCode::OK);
+        // … then cut the mount.
+        std::fs::rename(c.dir.join("music"), c.dir.join("music-gone")).unwrap();
+        // A different rung's request has no cached artifact: strict
+        // semantics (Decision 1) → retryable 503, never a silent 192
+        // substitution.
+        let (status, _, _) = get_stream(&c, "/api/stream/t1?quality=64").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        std::fs::rename(c.dir.join("music-gone"), c.dir.join("music")).ok();
+        std::fs::remove_dir_all(&c.dir).ok();
     }
 }
