@@ -225,37 +225,16 @@ impl FillService {
     /// One fill attempt: resolve the preferred source from catalog state,
     /// pace against the rate cap, run the cache-lane job.
     async fn process(&self, track_id: &str) {
-        // Catalog resolution only (Decision 3 order); no source access yet.
-        let by_track = crate::dedupe::sources_for_tracks(
-            &self.pool,
-            &[track_id.to_string()],
-            &self.local_roots,
-        )
-        .await;
-        let Some(chosen) = crate::dedupe::preferred_source(
-            by_track.get(track_id).map(|v| v.as_slice()).unwrap_or_default(),
-        )
-        .cloned()
-        else {
-            // No playable source per catalog state: nothing to warm.
+        let Some(source) = resolve_source(&self.pool, &self.local_roots, track_id).await else {
+            // No playable source per catalog state, or the source is
+            // unreachable right now: the discovery trigger or the restart
+            // backlog re-offers the track; fill never stalls the queue on
+            // it (Decision 4's freeze shape).
             self.skipped.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let abs_path = std::path::Path::new(&chosen.root_path).join(&chosen.rel_path);
-        if !abs_path.is_file() {
-            // Unreachable source (root degraded/offline): the discovery
-            // trigger or the restart backlog re-offers the track; fill
-            // never stalls the queue on it (Decision 4's freeze shape).
-            self.skipped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let version = crate::stream::source_version(&chosen);
-        let key = crate::stream::StreamCache::key(track_id, self.cfg.default_rung, &version);
-        let source = crate::stream::SourceChoice {
-            info: chosen,
-            abs_path,
-            source_version: version,
-        };
+        let key =
+            crate::stream::StreamCache::key(track_id, self.cfg.default_rung, &source.source_version);
 
         self.pace(source.info.size_bytes).await;
         self.started.fetch_add(1, Ordering::Relaxed);
@@ -325,6 +304,37 @@ impl FillService {
     pub fn queued(&self) -> Vec<String> {
         self.queue.lock().unwrap().iter().cloned().collect()
     }
+}
+
+/// Resolve the preferred source for `track_id` from **catalog state
+/// alone** (design Decision 3 order): preferred-source ordering over the
+/// track's available sources, then a reachability check. `None` when the
+/// track has no available source, or its file is not on disk right now
+/// (root degraded/offline) — callers re-offer the track later (fill
+/// re-queues on discovery/restart; the queue-head hook retries on the
+/// next refill). Shared by the fill workers and the queue-head pre-warm
+/// (task 3.2) so both resolve sources identically.
+pub async fn resolve_source(
+    pool: &SqlitePool,
+    local_roots: &[String],
+    track_id: &str,
+) -> Option<crate::stream::SourceChoice> {
+    let by_track =
+        crate::dedupe::sources_for_tracks(pool, &[track_id.to_string()], local_roots).await;
+    let chosen = crate::dedupe::preferred_source(
+        by_track.get(track_id).map(|v| v.as_slice()).unwrap_or_default(),
+    )
+    .cloned()?;
+    let abs_path = std::path::Path::new(&chosen.root_path).join(&chosen.rel_path);
+    if !abs_path.is_file() {
+        return None;
+    }
+    let version = crate::stream::source_version(&chosen);
+    Some(crate::stream::SourceChoice {
+        info: chosen,
+        abs_path,
+        source_version: version,
+    })
 }
 
 #[cfg(test)]

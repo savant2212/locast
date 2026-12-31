@@ -214,3 +214,47 @@ Quality gate at 3.1: `cargo test` **203 passed / 0 failed / 1 ignored**
 (196 + 7 new); `cargo build` warnings **7** = baseline (staged `FillStats` /
 `stats` / `queued` carry explicit `allow(dead_code)` until 6.2; dead
 `Processed` enum dropped, `Row` import moved to tests).
+
+## Task 3.2 — Queue-head pre-warm hook (completed 2026-12-31)
+
+Implementation (design Decision 4's orphaned `prewarm()` hook, completed):
+- **`queue::prewarm_head(state, user_id)`** — reads the queue, takes the
+  first two **upcoming** tracks (position order), resolves each source
+  catalog-only, and fires `StreamCache::prewarm()` (the pre-existing
+  fire-and-forget hook: playback lane, single-flight per key). Tracks
+  without a reachable source are skipped — a degraded root re-pre-warms on
+  later refills. **Not** gated by `warm_enabled`: that switch governs the
+  background reservoir trickle; this hook moves *imminent-playback*
+  transcode work earlier (same work the on-demand path would do, minus
+  user-visible latency). Documented on the function.
+- **Shared resolution:** `warmset::resolve_source(pool, local_roots,
+  track_id)` extracted from the fill worker's `process()` — preferred
+  source from catalog state + reachability check, in one place, so fill
+  and the head hook resolve identically.
+- **Call sites** (all queue-mutating HTTP paths, where `AppState` is in
+  hand): `get_queue_handler` (after `ensure_queue` — cold start /
+  promotion), `advance_handler` (after promotion + tail refill), and
+  `feedback.rs`'s skip/dislike hooks (eviction shifts the head). The pure
+  `refill`/`advance`/`on_skip`/`on_dislike` cores stay AppState-free
+  (existing tests untouched).
+- **No duplicates by construction:** `prewarm()` no-ops on a key already
+  Ready/in-flight; a Failed key was dropped by its job, so the next call
+  retries — repeated refills/polls of a stable head cannot duplicate
+  jobs.
+
+Verification — new integration test
+`queue::tests::queue_head_prewarm_warms_exactly_the_head_tracks` (real
+router + real `StreamCache` + real ffmpeg on sine fixtures):
+- Cold-start `GET /api/me/queue` ⇒ exactly two artifacts land, and their
+  track ids are exactly the queue's upcoming #1/#2 (read back from
+  `queue_items`); `jobs_started() == 2`.
+- Two more `GET`s with a stable head ⇒ `jobs_started()` stays 2 and no
+  tail-track artifacts appear (repeated refills never duplicate).
+- Two test-fixture lessons recorded inline: same-artist fixtures starve
+  the queue below the head (the radio strategy caps artist floods —
+  distinct artists needed), and the cache must be built
+  `.with_registry(pool)` or `warmcache::stats` never sees the artifacts.
+
+Quality gate at 3.2: `cargo test` **204 passed / 0 failed / 1 ignored**
+(203 + 1 new; the new test run 3× — stable); `cargo build` warnings
+**7** = baseline. No client changes ⇒ `npm test` not re-run.

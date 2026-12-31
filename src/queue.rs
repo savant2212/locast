@@ -158,6 +158,46 @@ async fn ensure_queue(pool: &SqlitePool, user_id: &str, cfg: &SequencerConfig) -
     Ok(())
 }
 
+/// Decision 4 queue-head fast lane (task 3.2): pre-warm the first two
+/// **upcoming** tracks at the default rung, so playback (and the
+/// client's prefetch) hits a warm cache. Fire-and-forget via
+/// [`StreamCache::prewarm`](crate::stream::StreamCache::prewarm):
+/// already Ready/in-flight keys are no-ops, so repeated refills (or
+/// queue polls) never duplicate jobs; a Failed key was dropped by its
+/// job, so the next call retries. Tracks without a reachable source are
+/// skipped (a degraded root re-pre-warms on later refills).
+///
+/// Deliberately **not** gated by `[cache] warm_enabled`: that switch
+/// governs the background reservoir trickle, while this hook moves
+/// imminent-playback transcode work earlier — the same work the on-demand
+/// stream path would do, minus the user-visible latency.
+pub async fn prewarm_head(state: &crate::AppState, user_id: &str) {
+    let items = match repo::get_queue(&state.pool, user_id).await {
+        Ok(items) => items,
+        Err(e) => {
+            tracing::error!(error = %e, "prewarm: queue read failed");
+            return;
+        }
+    };
+    let rung = state.config.quality.default_level;
+    let heads: Vec<String> = items
+        .iter()
+        .filter(|i| i.state == "upcoming")
+        .take(2)
+        .map(|i| i.track_id.clone())
+        .collect();
+    for track_id in heads {
+        // Catalog-only resolution (Decision 3 order); no mount access.
+        let Some(source) =
+            crate::warmset::resolve_source(&state.pool, &state.local_roots, &track_id).await
+        else {
+            continue;
+        };
+        let key = crate::stream::StreamCache::key(&track_id, rung, &source.source_version);
+        state.stream_cache.prewarm(&key, &source, rung);
+    }
+}
+
 // ---------------------------------------------------------------- handlers
 
 /// `GET /api/me/queue` — now playing + upcoming with `pickReason` sets and
@@ -171,6 +211,9 @@ pub async fn get_queue_handler(
         tracing::error!(error = %e, "queue ensure failed");
         return error(StatusCode::INTERNAL_SERVER_ERROR, "queue unavailable");
     }
+    // Decision 4 fast lane: cold start (or promotion) may have changed
+    // the head — pre-warm the upcoming #1/#2 (no-ops otherwise).
+    prewarm_head(&state, &user.0.id).await;
     let items = match repo::get_queue(&state.pool, &user.0.id).await {
         Ok(items) => items,
         Err(e) => {
@@ -223,14 +266,19 @@ pub async fn advance_handler(
     }
     let cfg = state.config.sequencer.clone();
     match advance(&state.pool, &user.0.id, &body, &cfg).await {
-        Ok(now_playing) => no_store(
-            Json(serde_json::json!({
-                "ok": true,
-                "nowPlaying": now_playing
-                    .map(|t| serde_json::json!({ "trackId": t })),
-            }))
-            .into_response(),
-        ),
+        Ok(now_playing) => {
+            // Decision 4 fast lane: promotion + tail refill shifted the
+            // head — pre-warm the new upcoming #1/#2.
+            prewarm_head(&state, &user.0.id).await;
+            no_store(
+                Json(serde_json::json!({
+                    "ok": true,
+                    "nowPlaying": now_playing
+                        .map(|t| serde_json::json!({ "trackId": t })),
+                }))
+                .into_response(),
+            )
+        }
         Err(AdvanceError::Stale) => error(
             StatusCode::CONFLICT,
             "stale advance: trackId is not the current now-playing track; refetch the queue",
@@ -692,5 +740,114 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn queue_head_prewarm_warms_exactly_the_head_tracks() {
+        // Change: degraded-mode-caching task 3.2 — refilling the queue
+        // pre-warms exactly the upcoming #1/#2 at the default rung on the
+        // fast lane, and repeated refills never duplicate jobs. Real
+        // files: the pre-warm jobs actually transcode.
+        let dir = std::env::temp_dir().join(format!("locast-prewarm-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("music");
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&root).unwrap();
+        let pool = crate::db::connect(dir.join("q.db").to_str().unwrap())
+            .await
+            .unwrap();
+        for i in 0..5 {
+            crate::testkit::seed_playable_track(
+                &pool,
+                &root,
+                &format!("t{i}"),
+                &format!("s{i}"),
+                &format!("song{i}.wav"),
+                &format!("Track {i}"),
+                // Distinct artists: the radio strategy caps same-artist
+                // floods, which would starve the queue below the head.
+                &format!("Artist {i}"),
+                1,
+            )
+            .await;
+        }
+        let cache = std::sync::Arc::new(
+            crate::stream::StreamCache::new(&cache_dir, 64 * 1024 * 1024, 2, "opus", "ogg", 600)
+                .unwrap()
+                .with_registry(pool.clone()),
+        );
+        let state = crate::AppState {
+            pool: pool.clone(),
+            roots: vec![],
+            config: crate::config::Config::default(),
+            local_roots: vec![root.to_string_lossy().to_string()],
+            webauthn: None,
+            auth_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(10_000, 60)),
+            stream_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(10_000, 60)),
+            import_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(10_000, 60)),
+            stream_cache: std::sync::Arc::clone(&cache),
+        };
+        let c = Ctx {
+            pool: pool.clone(),
+            app: crate::router(state),
+        };
+        let cookie = user_cookie(&c, "prewarm-user").await;
+
+        // First queue read: cold start materializes the queue; the hook
+        // pre-warms exactly the two head upcoming tracks (rung 192).
+        let value = get_queue(&c, &cookie).await;
+        assert!(value["upcoming"].as_array().unwrap().len() >= 2);
+        let heads: Vec<String> = sqlx::query_as(
+            "SELECT track_id FROM queue_items WHERE state = 'upcoming' \
+             ORDER BY position LIMIT 2",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(id,): (String,)| id)
+        .collect();
+        assert_eq!(heads.len(), 2);
+
+        // Both head artifacts land (registry + transcode jobs ran).
+        let start = std::time::Instant::now();
+        loop {
+            let (n, _) = crate::warmcache::stats(&pool).await.unwrap();
+            if n >= 2 {
+                break;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(15),
+                "prewarm artifacts never landed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(cache.jobs_started(), 2, "exactly two pre-warm jobs");
+        let mut warmed: Vec<String> = sqlx::query_as("SELECT track_id FROM cache_artifacts")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id,): (String,)| id)
+            .collect();
+        let mut expected = heads.clone();
+        warmed.sort();
+        expected.sort();
+        assert_eq!(warmed, expected, "exactly the head tracks pre-warm");
+
+        // Repeated queue reads: the head is stable ⇒ every pre-warm call
+        // is a no-op (Ready key) — no duplicate jobs, no tail-track
+        // artifacts.
+        let _ = get_queue(&c, &cookie).await;
+        let _ = get_queue(&c, &cookie).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            cache.jobs_started(),
+            2,
+            "repeated refills do not duplicate jobs"
+        );
+        let (n, _) = crate::warmcache::stats(&pool).await.unwrap();
+        assert_eq!(n, 2, "no tail-track artifacts appeared");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
