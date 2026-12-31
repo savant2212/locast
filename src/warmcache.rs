@@ -110,8 +110,7 @@ pub async fn update_last_served(pool: &SqlitePool, cache_key: &str, ts: i64) -> 
 }
 
 /// Warm-coverage statistics: (artifact count, total bytes).
-// Staged API: consumed by the status surface (degraded-mode-caching task 9).
-#[allow(dead_code)]
+/// Consumed by the status surface (`locast status`, task 6.2).
 pub async fn stats(pool: &SqlitePool) -> sqlx::Result<(i64, i64)> {
     let row = sqlx::query(
         "SELECT COUNT(*) AS n, COALESCE(SUM(size_bytes), 0) AS bytes FROM cache_artifacts",
@@ -122,12 +121,12 @@ pub async fn stats(pool: &SqlitePool) -> sqlx::Result<(i64, i64)> {
 }
 
 /// Registry rows grouped by track for one quality rung:
-/// `track_id -> [(source_version, size_bytes), …]`. Playable-now matching
-/// (design Decision 6) compares these versions against the fingerprint
-/// computed from the catalog — the comparison itself happens in Rust
-/// because `source_version` is a SHA-256 over DB fields.
-// Staged API: consumed by degraded-mode queue planning (task 6).
-#[allow(dead_code)]
+/// `track_id -> [(source_version, size_bytes), …]`. Consumed by the
+/// fill-backlog derivation (Decision 4: what is not yet warm at the
+/// default rung) and the status surface (task 6.2). Playable-now
+/// matching (design Decision 6) compares versions against the
+/// fingerprint computed from the catalog — the comparison happens in
+/// Rust because `source_version` is a SHA-256 over DB fields.
 pub async fn registry_by_track(
     pool: &SqlitePool,
     quality: i64,

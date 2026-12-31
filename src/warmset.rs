@@ -57,8 +57,11 @@ pub struct FillConfig {
     pub default_rung: u32,
 }
 
-/// Counters for the status surface (Decision 9) and the task-3.1 tests.
-// Staged API: consumed by the status surface (degraded-mode-caching task 6.2).
+/// Counters for in-process fill observability. Consumed by tests
+/// (tasks 3.1, 5.2); the operator-facing status surface (`locast
+/// status`, task 6.2) reads **persisted** registry state instead —
+/// the CLI is a separate process and cannot see these (Decision 9
+/// boundary), with per-event journal logging covering live progress.
 #[derive(Debug, Clone, Copy, Default)]
 #[allow(dead_code)]
 pub struct FillStats {
@@ -274,6 +277,7 @@ impl FillService {
             crate::stream::StreamCache::key(track_id, self.cfg.default_rung, &source.source_version);
 
         self.pace(source.info.size_bytes).await;
+        let src_bytes = source.info.size_bytes;
         self.started.fetch_add(1, Ordering::Relaxed);
         let n = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         self.max_in_flight.fetch_max(n, Ordering::Relaxed);
@@ -285,6 +289,15 @@ impl FillService {
         match result {
             crate::stream::FillOutcome::Warmed => {
                 self.completed.fetch_add(1, Ordering::Relaxed);
+                // Journal-visible fill activity (task 6.2, Decision 9):
+                // the status CLI runs in a separate process and reads
+                // persisted state, so per-event logging is the operator
+                // surface for live fill progress.
+                tracing::info!(
+                    track_id,
+                    bytes = src_bytes,
+                    "fill: track warmed"
+                );
             }
             crate::stream::FillOutcome::Failed(msg) => {
                 self.failed.fetch_add(1, Ordering::Relaxed);
@@ -337,8 +350,9 @@ impl FillService {
         }
     }
 
-    /// Current queue contents (test/visibility aid).
-    // Staged API: task 6.2 wires the status surface; tests assert here.
+    /// Current queue contents: tests assert here (tasks 3.1, 5.2); the
+    /// operator-facing surface reads persisted state instead (Decision
+    /// 9 boundary — see [`FillStats`]).
     #[allow(dead_code)]
     pub fn queued(&self) -> Vec<String> {
         self.queue.lock().unwrap().iter().cloned().collect()

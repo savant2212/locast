@@ -529,3 +529,53 @@ in-memory config):
 Quality gate at 6.1: `cargo test` **219 passed / 0 failed / 1 ignored**
 (217 + 2 new); `cargo build` warnings **7** = baseline. No client
 changes ⇒ `npm test` not re-run.
+
+## Task 6.2 — Status surface (completed 2026-12-31)
+
+Design constraint honored: `locast status` is a **separate process**
+(the predecessor change's established boundary — it cannot see the
+server's in-memory state). The warm-set block therefore derives every
+fact from persisted state + the CLI's own reachability probe:
+
+- **`warm_set_status_lines`** (main.rs, unit-tested): coverage
+  `warm/total tracks at {default rung}` — total uses the fill
+  backlog's own definition (unmerged tracks with an available source,
+  Decision 4), warm counts `registry_by_track(default_rung)`; GiB used
+  (`warmcache::stats`) vs `cache_max_mb` budget; fill activity line
+  (workers, rate cap via `human_bytes`, artifacts warmed in last 24 h
+  from `warmed_at`, pending backlog = total − warm, trickle switch
+  state; `warm_enabled = false` reports the switch instead);
+  `degraded mode: yes/no` from the same probe that feeds the per-root
+  lines. Staged APIs wired and their stale comments removed:
+  `warmcache::stats`, `registry_by_track` (already consumed by
+  `enqueue_backlog` — the `allow(dead_code)` was obsolete).
+- **Activity counters, honest split:** fill events now log per warm
+  (`"fill: track warmed"` — matches the scan's per-file logging
+  density); ranked eviction already logs each event
+  (`"ranked eviction: warm set back under the watermark"`). The
+  in-process `FillStats`/`queued` stay test-consumed with `allow
+  (dead_code)` and a corrected comment (Decision 9 boundary documented
+  at the API, not left as a vague "staged" note).
+
+The test earned its keep immediately: first run printed
+`20480.0 GiB` — MiB formatted as GiB; fixed (`/ 1024`).
+
+Verification — scripted `locast status` against the real instance
+(mount up, live old-binary instance untouched; the run applied the
+additive v5 migration to the live DB — old process never references
+the table):
+
+```
+root /Volumes/music: ok (last ok 2026-12-31 21:05:54 UTC, ...)
+warm set: 0/1281 tracks at 192 kbps — 0.0 GiB of 20.0 GiB budget (0 artifacts)
+fill: 1 worker(s), rate cap 256 KiB/s — 0 warmed in last 24 h, 1281 tracks pending (backlog trickle on)
+degraded mode: no
+status: ready        (exit 0)
+```
+
+Real catalog: **1281 active tracks**; the warm set is empty because
+the live instance predates fill — the 7.1 drill builds it.
+
+Quality gate at 6.2: `cargo test` **222 passed / 0 failed / 1 ignored**
+(219 + 3 new); `cargo build` warnings **7** = baseline. No client
+changes ⇒ `npm test` not re-run.

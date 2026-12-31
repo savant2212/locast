@@ -487,6 +487,7 @@ async fn cli_dispatch(cfg: &config::Config, args: &[String]) -> anyhow::Result<O
             // merged with the persisted scan-fact timestamps. The probe runs
             // off the async executor like the readiness root check (a hung
             // NAS stat must not stall the CLI silently).
+            let mut any_root_degraded = false;
             if !cfg.library_roots.is_empty() {
                 let roots_for_probe: Vec<std::path::PathBuf> =
                     cfg.library_roots.iter().map(|r| r.path.clone()).collect();
@@ -498,6 +499,7 @@ async fn cli_dispatch(cfg: &config::Config, args: &[String]) -> anyhow::Result<O
                 })
                 .await
                 .unwrap_or_default();
+                any_root_degraded = reachability.iter().any(|ok| !ok);
                 let persisted = indexer::persisted_root_scan_states(&pool).await;
                 for (root, reachable) in cfg.library_roots.iter().zip(reachability) {
                     let key = root.path.to_string_lossy().to_string();
@@ -511,6 +513,13 @@ async fn cli_dispatch(cfg: &config::Config, args: &[String]) -> anyhow::Result<O
                         fmt_opt_datetime(last_scan),
                     );
                 }
+            }
+            // Warm-set surface (change: degraded-mode-caching, task 6.2,
+            // design Decision 9): coverage, budget, fill activity and the
+            // degraded indicator — same separate-process boundary as the
+            // per-root lines above.
+            for line in warm_set_status_lines(&pool, &cfg, any_root_degraded).await? {
+                println!("{line}");
             }
             if report.ok() {
                 println!("status: ready");
@@ -784,4 +793,176 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// Warm-set status lines for `locast status` (change:
+/// degraded-mode-caching, task 6.2, design Decision 9): coverage at the
+/// default rung, budget usage, fill activity and the degraded-mode
+/// indicator. Every input is a **persisted** fact (registry + catalog)
+/// or the CLI's own reachability probe — this process cannot see the
+/// server's in-memory fill counters, the same boundary the per-root
+/// health lines live under. Eviction activity is not persisted; the
+/// ranked-eviction path logs each event to the journal instead.
+async fn warm_set_status_lines(
+    pool: &sqlx::SqlitePool,
+    cfg: &config::Config,
+    any_root_degraded: bool,
+) -> anyhow::Result<Vec<String>> {
+    // "Total tracks" uses the fill backlog's own definition (Decision
+    // 4): unmerged logical tracks with at least one available source —
+    // the set warm fill targets.
+    let total: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM logical_tracks t \
+         WHERE t.merged_into_id IS NULL \
+           AND EXISTS (SELECT 1 FROM file_sources s \
+                       WHERE s.track_id = t.id AND s.unavailable_at IS NULL)",
+    )
+    .fetch_one(pool)
+    .await?;
+    let total = total.0;
+    let rung = cfg.quality.default_level as i64;
+    let warm = warmcache::registry_by_track(pool, rung).await?.len() as i64;
+    let (artifacts, bytes) = warmcache::stats(pool).await?;
+    let day_ms: i64 = 24 * 3600 * 1000;
+    let since = warmcache::now_ms() - day_ms;
+    let warmed_24h: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM cache_artifacts WHERE warmed_at >= ?",
+    )
+    .bind(since)
+    .fetch_one(pool)
+    .await?;
+    let warmed_24h = warmed_24h.0;
+
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    let mut out = vec![format!(
+        "warm set: {warm}/{total} tracks at {rung} kbps — {:.1} GiB of {:.1} GiB budget \
+         ({artifacts} artifacts)",
+        bytes as f64 / gib,
+        cfg.transcode.cache_max_mb as f64 / 1024.0, // MiB → GiB
+    )];
+    if !cfg.cache.warm_enabled {
+        out.push("fill: disabled (warm_enabled = false)".to_string());
+    } else {
+        let pending = total.saturating_sub(warm);
+        let backlog = if cfg.cache.backlog_enabled {
+            "on".to_string()
+        } else {
+            "off".to_string()
+        };
+        out.push(format!(
+            "fill: {} worker(s), rate cap {} — {} warmed in last 24 h, \
+             {pending} tracks pending (backlog trickle {backlog})",
+            cfg.cache.fill_concurrency.max(1),
+            human_bytes(cfg.cache.fill_rate_limit),
+            warmed_24h,
+        ));
+    }
+    out.push(format!(
+        "degraded mode: {}",
+        if any_root_degraded { "yes" } else { "no" }
+    ));
+    Ok(out)
+}
+
+/// Human-readable byte rate ("256 KiB/s", "0" = disabled).
+fn human_bytes(n: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = KIB * 1024;
+    if n == 0 {
+        return "off".to_string();
+    }
+    if n >= MIB {
+        format!("{:.1} MiB/s", n as f64 / MIB as f64)
+    } else {
+        format!("{} KiB/s", n / KIB)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status_cfg(cache_max_mb: u64) -> config::Config {
+        let mut cfg = config::Config::default();
+        cfg.library_roots.push(config::RootConfig {
+            path: std::path::PathBuf::from("/srv/music"),
+            kind: config::RootKind::Local,
+            watcher: config::WatcherMode::Native,
+            poll_interval_secs: 300,
+        });
+        cfg.transcode.cache_max_mb = cache_max_mb;
+        cfg
+    }
+
+    #[tokio::test]
+    async fn warm_set_lines_empty_catalog() {
+        let dir = std::env::temp_dir().join(format!("locast-status-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let lines = warm_set_status_lines(&pool, &status_cfg(20480), false)
+            .await
+            .unwrap();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("warm set: 0/0 tracks at 192 kbps"), "{}", lines[0]);
+        assert!(lines[0].contains("of 20.0 GiB budget"), "{}", lines[0]);
+        assert!(lines[1].starts_with("fill: 1 worker(s)"), "{}", lines[1]);
+        assert!(lines[1].contains("256 KiB/s"), "{}", lines[1]);
+        assert!(lines[1].contains("0 tracks pending"), "{}", lines[1]);
+        assert_eq!(lines[2], "degraded mode: no");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn warm_set_lines_counts_and_flags() {
+        let dir = std::env::temp_dir().join(format!("locast-status-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        // Two catalog tracks; one warmed at the default rung with a
+        // fresh artifact (counts toward the 24 h activity).
+        crate::testkit::seed_playable_track(&pool, &root, "t0", "s0", "a.wav", "A", "X", 1).await;
+        crate::testkit::seed_playable_track(&pool, &root, "t1", "s1", "b.wav", "B", "X", 1).await;
+        crate::warmcache::insert_artifact(
+            &pool,
+            &crate::warmcache::ArtifactRow {
+                cache_key: "t0-192-aa".into(),
+                track_id: "t0".into(),
+                quality: 192,
+                source_version: "aa".into(),
+                size_bytes: 3 * 1024 * 1024 * 1024,
+                path: "/x/t0.ogg".into(),
+                warmed_at: crate::warmcache::now_ms(),
+                last_served_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let lines = warm_set_status_lines(&pool, &status_cfg(20480), true)
+            .await
+            .unwrap();
+        assert!(lines[0].contains("warm set: 1/2 tracks at 192 kbps"), "{}", lines[0]);
+        assert!(lines[0].contains("3.0 GiB of 20.0 GiB"), "{}", lines[0]);
+        assert!(lines[1].contains("1 warmed in last 24 h"), "{}", lines[1]);
+        assert!(lines[1].contains("1 tracks pending"), "{}", lines[1]);
+        assert_eq!(lines[2], "degraded mode: yes");
+
+        // Disabled fill reports the switch instead of activity.
+        let mut cfg = status_cfg(20480);
+        cfg.cache.warm_enabled = false;
+        let lines = warm_set_status_lines(&pool, &cfg, false).await.unwrap();
+        assert_eq!(lines[1], "fill: disabled (warm_enabled = false)");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn human_bytes_formats() {
+        assert_eq!(human_bytes(0), "off");
+        assert_eq!(human_bytes(256 * 1024), "256 KiB/s");
+        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MiB/s");
+    }
 }
