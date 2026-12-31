@@ -380,3 +380,64 @@ path running (early-return) on every job completion; clean shutdown.
 Quality gate at 4.2: `cargo test` **214 passed / 0 failed / 1 ignored**
 (209 + 5 new); `cargo build` warnings **7** = baseline. No client
 changes ⇒ `npm test` not re-run.
+
+## Task 5.1 — Degraded-mode queue planning (completed 2026-12-31)
+
+Implementation (design Decision 6):
+- **`queue::PlanningCtx`** — roots + local_roots + default rung, built
+  from `AppState` at every queue-mutating handler; `any_root_degraded()`
+  reads the predecessor change's global state machine
+  (`indexer::root_health`, whose `allow(dead_code)` is now removed —
+  this is its production consumer). Threaded through
+  `refill`/`ensure_queue`/`advance`/`on_skip`/`on_dislike` (tests are
+  HTTP-driven, so no test churn).
+- **`playable_now_set`** — catalog state only (Decision 3 order, no fs):
+  a track is playable-now when its preferred source's root is **not**
+  Degraded (normal serving path), or the registry holds an artifact at
+  the default rung whose `source_version` matches the catalogued
+  fingerprint. Partial degradation stays honest: healthy-root tracks
+  keep playing; only degraded-root tracks need the cached set.
+- **`refill` integration:** while any root is degraded —
+  1. `replace_unplayable_upcoming` evicts upcoming entries outside the
+     playable set **before** sizing the top-up (head stable while
+     playing, Decision 6);
+  2. the catalog is restricted to the playable set **before selection**
+     — the preference machinery (inclination, genre floor, discovery,
+     cooldowns) operates within it unchanged;
+  3. an empty cached set yields `Ok(0)` — the queue reports the explicit
+     state instead of picking tracks that would 503.
+- **Explicit state:** `GET /api/me/queue` now carries `"degraded": bool`
+  — an empty queue in degraded mode is intentional, not a failure
+  (additive field; client untouched per Decision 7).
+- **Test hook:** `indexer::set_health_for_test` forces a root's state —
+  outages simulated through the real state machine's read side without
+  filesystem games.
+
+Verification — e2e `queue::tests::degraded_root_plans_from_the_cached_set`
+(real router, simulated Degraded root): cache-only picks (upcoming ⊆
+{cached tracks}), stale upcoming replaced, head stable across the
+degradation, empty cached set ⇒ well-formed 200 with `degraded: true`
+and depth 0 (no retry loop), recovery re-widens on the next advance.
+
+Two findings recorded:
+- **Fixture lesson:** the strategy hard-excludes tracks inside the
+  recent-selection window — a 6-track catalog exhausts to **zero** picks
+  after one pass ("stop rather than stall"); the fixture needed 20
+  tracks (the existing tests' pattern) and SQL-only sources (no files ⇒
+  head pre-warm skips them ⇒ no background perturbation; playable-now
+  reads catalog+registry state only).
+- **Flake caught and fixed (seed-dependent, ~1/12 runs):** the strategy
+  can repeat a track within one selection batch (observed: one track as
+  both `playing` and `upcoming`). The replacement pass initially used
+  the track-scoped `evict_queue_item`, which then deleted the *playing*
+  row too and the head shifted. Fixed with the upcoming-scoped
+  `evict_upcoming_item` (the `on_dislike` tool) + comment. The
+  intra-batch repetition itself is **pre-existing** selection behavior,
+  deliberately not touched (Decision 6: preference semantics unchanged)
+  — flagged here for a possible future change; the queue layer now
+  tolerates it.
+
+Quality gate at 5.1: `cargo test` **215 passed / 0 failed / 1 ignored**
+(214 + 1 new; the new test stress-run **25× clean** post-fix);
+`cargo build` warnings **7** = baseline. No client changes ⇒ `npm test`
+not re-run.

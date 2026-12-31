@@ -24,6 +24,8 @@
 //!
 //! Responses are `no-store` (Decision 9).
 
+use std::collections::HashSet;
+
 use axum::extract::State;
 use axum::http::header::CACHE_CONTROL;
 use axum::http::StatusCode;
@@ -53,6 +55,139 @@ fn error(status: StatusCode, message: &str) -> Response {
     no_store((status, Json(serde_json::json!({ "error": message }))).into_response())
 }
 
+// ------------------------------------------------------- degraded planning
+
+/// Planning inputs for queue materialization (change:
+/// degraded-mode-caching, task 5.1): what `refill` needs beyond
+/// pool/user/sequencer config to plan from the cached set while a root
+/// is degraded. Root health itself is read from the indexer's global
+/// state machine (`indexer::root_health`) — deliberately not threaded.
+pub struct PlanningCtx<'a> {
+    /// Configured library roots (health probed per source root).
+    pub roots: &'a [crate::config::RootConfig],
+    /// Local roots as path strings (preferred-source ordering).
+    pub local_roots: &'a [String],
+    /// The default quality rung the warm set holds.
+    pub default_rung: u32,
+}
+
+impl<'a> PlanningCtx<'a> {
+    /// Build from the app state.
+    pub fn from_state(state: &'a crate::AppState) -> Self {
+        Self {
+            roots: &state.roots,
+            local_roots: &state.local_roots,
+            default_rung: state.config.quality.default_level,
+        }
+    }
+
+    /// Any configured root currently **Degraded**? The trigger for
+    /// playable-now restriction + unplayable-upcoming replacement
+    /// (design Decision 6). `Unknown`/`Ok` roots never trigger it.
+    pub fn any_root_degraded(&self) -> bool {
+        self.roots.iter().any(|r| {
+            crate::indexer::root_health(&r.path).state == crate::indexer::RootHealth::Degraded
+        })
+    }
+}
+
+/// The subset of `track_ids` playable-now (design Decision 6): the
+/// preferred source's root is not Degraded (the normal serving path
+/// applies), **or** the registry holds an artifact at the default rung
+/// whose `source_version` matches the catalogued fingerprint. Catalog
+/// state only — no filesystem access (Decision 3 order) — so the answer
+/// is stable while a mount is down.
+async fn playable_now_set(
+    pool: &SqlitePool,
+    track_ids: &[String],
+    p: &PlanningCtx<'_>,
+) -> anyhow::Result<HashSet<String>> {
+    let mut out = HashSet::new();
+    if track_ids.is_empty() {
+        return Ok(out);
+    }
+    let by_track = crate::dedupe::sources_for_tracks(pool, track_ids, p.local_roots).await;
+    // Registry artifacts at the default rung: (track, fingerprint).
+    let cached: HashSet<(String, String)> = sqlx::query_as::<_, (String, String)>(
+        "SELECT track_id, source_version FROM cache_artifacts WHERE quality = ?",
+    )
+    .bind(p.default_rung as i64)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    for id in track_ids {
+        let Some(preferred) = crate::dedupe::preferred_source(
+            by_track.get(id).map(|v| v.as_slice()).unwrap_or_default(),
+        ) else {
+            continue; // no available source per catalog state
+        };
+        let root_degraded =
+            crate::indexer::root_health(std::path::Path::new(&preferred.root_path)).state
+                == crate::indexer::RootHealth::Degraded;
+        if !root_degraded {
+            out.insert(id.clone());
+            continue;
+        }
+        // Degraded root: playable only from a matching cached artifact.
+        let version = crate::stream::source_version(preferred);
+        if cached.contains(&(id.clone(), version)) {
+            out.insert(id.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Replace unplayable upcoming entries (task 5.1): evict upcoming queue
+/// items whose track is not playable-now, so the refill can bring in
+/// cached-set tracks. The now-playing head stays (Decision 6's
+/// tail-recompute rule). Returns the number evicted.
+async fn replace_unplayable_upcoming(
+    pool: &SqlitePool,
+    user_id: &str,
+    p: &PlanningCtx<'_>,
+) -> anyhow::Result<usize> {
+    let items = repo::get_queue(pool, user_id).await?;
+    let upcoming: Vec<String> = items
+        .iter()
+        .filter(|i| i.state == "upcoming")
+        .map(|i| i.track_id.clone())
+        .collect();
+    if upcoming.is_empty() {
+        return Ok(0);
+    }
+    let playable = playable_now_set(pool, &upcoming, p).await?;
+    let mut evicted = 0;
+    for track_id in upcoming {
+        // Upcoming-scoped delete: a track may hold an upcoming row *and*
+        // a playing row (the strategy can repeat a track within one
+        // batch); the head must survive the replacement pass (Decision
+        // 6), so never touch non-upcoming rows here.
+        if !playable.contains(&track_id)
+            && repo::evict_upcoming_item(pool, user_id, &track_id).await?
+        {
+            evicted += 1;
+        }
+    }
+    Ok(evicted)
+}
+
+/// Restrict the catalog to the playable-now set (task 5.1): the
+/// preference machinery (inclination, genre floor, discovery,
+/// cooldowns) operates within the restricted set unchanged.
+async fn restrict_playable_now(
+    pool: &SqlitePool,
+    catalog: Vec<sequencer::CatalogTrack>,
+    p: &PlanningCtx<'_>,
+) -> anyhow::Result<Vec<sequencer::CatalogTrack>> {
+    let ids: Vec<String> = catalog.iter().map(|t| t.id.clone()).collect();
+    let playable = playable_now_set(pool, &ids, p).await?;
+    Ok(catalog
+        .into_iter()
+        .filter(|t| playable.contains(&t.id))
+        .collect())
+}
+
 // ------------------------------------------------------------- materialize
 
 /// Materialize/refill the acting user's queue up to `queue_depth` upcoming
@@ -62,8 +197,17 @@ async fn refill(
     pool: &SqlitePool,
     user_id: &str,
     cfg: &SequencerConfig,
+    planning: &PlanningCtx<'_>,
 ) -> anyhow::Result<usize> {
-    let existing = repo::get_queue(pool, user_id).await?;
+    let mut existing = repo::get_queue(pool, user_id).await?;
+    // Degraded-mode planning (task 5.1): while any root is degraded,
+    // replace unplayable upcoming entries before sizing the top-up.
+    if planning.any_root_degraded() {
+        let replaced = replace_unplayable_upcoming(pool, user_id, planning).await?;
+        if replaced > 0 {
+            existing = repo::get_queue(pool, user_id).await?;
+        }
+    }
     let upcoming = existing.iter().filter(|i| i.state == "upcoming").count() as i64;
     // Target: queue_depth upcoming tracks plus a now-playing row (the
     // playing slot is an extra pick when the queue is empty).
@@ -74,6 +218,15 @@ async fn refill(
         return Ok(0);
     }
     let catalog = sequencer::load_catalog(pool).await?;
+    // Degraded-mode planning (task 5.1): restrict candidates to the
+    // playable-now set; an empty cached set yields the explicit
+    // degraded/empty state (the handler reports it) instead of picks
+    // that would 503.
+    let catalog = if planning.any_root_degraded() {
+        restrict_playable_now(pool, catalog, planning).await?
+    } else {
+        catalog
+    };
     if catalog.is_empty() {
         return Ok(0);
     }
@@ -144,10 +297,15 @@ async fn refill(
 /// queue materializes a playable default (cold start: the strategy's
 /// cold-start path needs no feedback); a queue with upcoming rows but no
 /// playing row promotes the next one.
-async fn ensure_queue(pool: &SqlitePool, user_id: &str, cfg: &SequencerConfig) -> anyhow::Result<()> {
+async fn ensure_queue(
+    pool: &SqlitePool,
+    user_id: &str,
+    cfg: &SequencerConfig,
+    planning: &PlanningCtx<'_>,
+) -> anyhow::Result<()> {
     let items = repo::get_queue(pool, user_id).await?;
     if items.is_empty() {
-        refill(pool, user_id, cfg).await?;
+        refill(pool, user_id, cfg, planning).await?;
         return Ok(());
     }
     if !items.iter().any(|i| i.state == "playing")
@@ -207,7 +365,8 @@ pub async fn get_queue_handler(
     user: AuthUser,
 ) -> Response {
     let cfg = state.config.sequencer.clone();
-    if let Err(e) = ensure_queue(&state.pool, &user.0.id, &cfg).await {
+    let planning = PlanningCtx::from_state(&state);
+    if let Err(e) = ensure_queue(&state.pool, &user.0.id, &cfg, &planning).await {
         tracing::error!(error = %e, "queue ensure failed");
         return error(StatusCode::INTERNAL_SERVER_ERROR, "queue unavailable");
     }
@@ -240,6 +399,10 @@ pub async fn get_queue_handler(
                 .map(|i| serde_json::json!({ "trackId": i.track_id })),
             "upcoming": upcoming,
             "queueDepth": upcoming.len(),
+            // Explicit degraded state (task 5.1): the queue is planned
+            // from the cached set while a root is degraded — an empty
+            // queue in this mode is intentional, not a failure.
+            "degraded": planning.any_root_degraded(),
         }))
         .into_response(),
     )
@@ -265,7 +428,8 @@ pub async fn advance_handler(
         return error(StatusCode::BAD_REQUEST, "eventId must be a UUID");
     }
     let cfg = state.config.sequencer.clone();
-    match advance(&state.pool, &user.0.id, &body, &cfg).await {
+    let planning = PlanningCtx::from_state(&state);
+    match advance(&state.pool, &user.0.id, &body, &cfg, &planning).await {
         Ok(now_playing) => {
             // Decision 4 fast lane: promotion + tail refill shifted the
             // head — pre-warm the new upcoming #1/#2.
@@ -315,6 +479,7 @@ async fn advance(
     user_id: &str,
     body: &AdvanceBody,
     cfg: &SequencerConfig,
+    planning: &PlanningCtx<'_>,
 ) -> Result<Option<String>, AdvanceError> {
     // Canonical duration for the completed-play record (null when the
     // track is unknown/unprobed).
@@ -358,7 +523,7 @@ async fn advance(
         now_playing = promoted.map(|i| i.track_id);
     }
     // Refill the tail back to queue_depth (consume triggers refill).
-    refill(pool, user_id, cfg).await?;
+    refill(pool, user_id, cfg, planning).await?;
     Ok(now_playing)
 }
 
@@ -376,6 +541,7 @@ pub async fn on_skip(
     user_id: &str,
     track_id: &str,
     cfg: &SequencerConfig,
+    planning: &PlanningCtx<'_>,
 ) -> anyhow::Result<()> {
     repo::evict_queue_item(pool, user_id, track_id).await?;
     let items = repo::get_queue(pool, user_id).await?;
@@ -384,7 +550,7 @@ pub async fn on_skip(
     {
         repo::promote_next_playing(pool, user_id).await?;
     }
-    refill(pool, user_id, cfg).await?;
+    refill(pool, user_id, cfg, planning).await?;
     Ok(())
 }
 
@@ -395,9 +561,10 @@ pub async fn on_dislike(
     user_id: &str,
     track_id: &str,
     cfg: &SequencerConfig,
+    planning: &PlanningCtx<'_>,
 ) -> anyhow::Result<()> {
     if repo::evict_upcoming_item(pool, user_id, track_id).await? {
-        refill(pool, user_id, cfg).await?;
+        refill(pool, user_id, cfg, planning).await?;
     }
     Ok(())
 }
@@ -847,6 +1014,201 @@ mod tests {
         );
         let (n, _) = crate::warmcache::stats(&pool).await.unwrap();
         assert_eq!(n, 2, "no tail-track artifacts appeared");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn degraded_root_plans_from_the_cached_set() {
+        // Change: degraded-mode-caching task 5.1 — e2e with a simulated
+        // degraded root: picks are cache-only, stale upcoming entries
+        // get replaced, and an empty cached set yields the explicit
+        // degraded state instead of retry loops.
+        //
+        // Catalog: 20 SQL-only tracks (the ctx() pattern) — the radio
+        // strategy hard-excludes tracks inside the recent-selection
+        // window, so a small catalog exhausts to zero picks after one
+        // pass; 20 keeps every phase's arithmetic honest. No source
+        // files exist, so head pre-warm (task 3.2) skips them
+        // (unreachable) and no background job can perturb the test;
+        // playable-now reads catalog + registry state only anyway.
+        let dir = std::env::temp_dir().join(format!("locast-degraded-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        let pool = crate::db::connect(dir.join("q.db").to_str().unwrap())
+            .await
+            .unwrap();
+        for i in 0..20 {
+            sqlx::query(
+                "INSERT INTO logical_tracks (id, artist, album, title, genre, year, \
+                 created_at, updated_at) VALUES (?, ?, ?, ?, 'Rock', 2020, 0, 0)",
+            )
+            .bind(format!("t{i}"))
+            .bind(format!("A{i}"))
+            .bind(format!("Al{i}"))
+            .bind(format!("Ti{i}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO file_sources (id, track_id, root_path, rel_path, format, \
+                 encoding, bitrate, size_bytes, mtime, fingerprint, duration_ms, added_at) \
+                 VALUES (?, ?, ?, ?, 'flac', 'flac', 0, 1000, 0, NULL, 60000, ?)",
+            )
+            .bind(format!("s{i}"))
+            .bind(format!("t{i}"))
+            .bind(root.to_string_lossy().to_string())
+            .bind(format!("f{i}.flac"))
+            .bind(now() - 5 * 86_400_000)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let cache = std::sync::Arc::new(
+            crate::stream::StreamCache::new(&dir.join("cache"), 64 * 1024 * 1024, 2, "opus", "ogg", 600)
+                .unwrap(),
+        );
+        let state = crate::AppState {
+            pool: pool.clone(),
+            roots: vec![crate::config::RootConfig {
+                path: root.clone(),
+                kind: crate::config::RootKind::Local,
+                watcher: crate::config::WatcherMode::Off,
+                poll_interval_secs: 300,
+            }],
+            config: crate::config::Config::default(),
+            local_roots: vec![root.to_string_lossy().to_string()],
+            webauthn: None,
+            auth_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(10_000, 60)),
+            stream_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(10_000, 60)),
+            import_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(10_000, 60)),
+            stream_cache: std::sync::Arc::clone(&cache),
+        };
+        let c = Ctx {
+            pool: pool.clone(),
+            app: crate::router(state),
+        };
+        let cookie = user_cookie(&c, "degraded-user").await;
+
+        // Cold start: twelve upcoming (queue_depth) + now playing.
+        let q1 = get_queue(&c, &cookie).await;
+        assert_eq!(q1["queueDepth"], 12);
+        assert_eq!(q1["degraded"], false);
+
+        // Warm artifacts for t0/t1 at the default rung, fingerprinted
+        // exactly the way the serving path computes them.
+        let local_roots = vec![root.to_string_lossy().to_string()];
+        for t in ["t0", "t1"] {
+            let by_track =
+                crate::dedupe::sources_for_tracks(&pool, &[t.to_string()], &local_roots).await;
+            let chosen = crate::dedupe::preferred_source(by_track.get(t).unwrap()).unwrap();
+            let version = crate::stream::source_version(chosen);
+            crate::warmcache::insert_artifact(
+                &pool,
+                &crate::warmcache::ArtifactRow {
+                    cache_key: format!("{t}-192-{version}"),
+                    track_id: t.to_string(),
+                    quality: 192,
+                    source_version: version,
+                    size_bytes: 10,
+                    path: format!("/cache/{t}.ogg"),
+                    warmed_at: crate::auth::now_ms_public(),
+                    last_served_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        // Simulate the outage: the root's health state machine flips.
+        crate::indexer::set_health_for_test(&root, crate::indexer::RootHealth::Degraded);
+
+        // A skip triggers refill: unplayable upcoming entries are
+        // replaced, new picks are cache-only, the flag surfaces.
+        let skipped = q1["upcoming"][0]["trackId"].as_str().unwrap().to_string();
+        let (status, _) = request(
+            &c,
+            "POST",
+            "/api/me/feedback",
+            Some(&cookie),
+            Some(serde_json::json!({
+                "eventId": uuid::Uuid::new_v4().to_string(),
+                "clientTimestamp": now(),
+                "trackId": skipped,
+                "type": "skip",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let q2 = get_queue(&c, &cookie).await;
+        assert_eq!(q2["degraded"], true);
+        let upcoming: Vec<String> = q2["upcoming"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["trackId"].as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            upcoming.iter().all(|t| t == "t0" || t == "t1"),
+            "cache-only picks: {upcoming:?}"
+        );
+        // Head stable: now-playing survives the degradation (Decision 6).
+        assert_eq!(
+            q2["nowPlaying"]["trackId"], q1["nowPlaying"]["trackId"],
+            "head stable while playing"
+        );
+
+        // Empty cached set: artifacts drop; the next refill leaves only
+        // the stable head and the queue reports the explicit
+        // degraded/empty state — a well-formed 200 with the flag set,
+        // not a retry loop.
+        sqlx::query("DELETE FROM cache_artifacts")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let head = q2["nowPlaying"]["trackId"].as_str().unwrap().to_string();
+        let next_up = q2["upcoming"][0]["trackId"].as_str().unwrap().to_string();
+        let (status, _) = request(
+            &c,
+            "POST",
+            "/api/me/feedback",
+            Some(&cookie),
+            Some(serde_json::json!({
+                "eventId": uuid::Uuid::new_v4().to_string(),
+                "clientTimestamp": now(),
+                "trackId": next_up,
+                "type": "skip",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let q3 = get_queue(&c, &cookie).await;
+        assert_eq!(q3["queueDepth"], 0, "no playable picks remain");
+        assert_eq!(q3["degraded"], true, "explicit degraded state");
+        assert_eq!(q3["nowPlaying"]["trackId"], head, "head still stable");
+
+        // Recovery: the root is healthy again — the next advance refills
+        // from the full catalog (Decision 6: the queue re-widens).
+        crate::indexer::set_health_for_test(&root, crate::indexer::RootHealth::Ok);
+        let (status, _) = request(
+            &c,
+            "POST",
+            "/api/me/queue/advance",
+            Some(&cookie),
+            Some(serde_json::json!({
+                "eventId": uuid::Uuid::new_v4().to_string(),
+                "clientTimestamp": now(),
+                "trackId": head,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let q4 = get_queue(&c, &cookie).await;
+        assert_eq!(q4["degraded"], false);
+        assert!(
+            q4["queueDepth"].as_u64().unwrap() >= 1,
+            "refilled from the full catalog"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

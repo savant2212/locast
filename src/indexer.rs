@@ -331,8 +331,7 @@ async fn record_root_health(pool: &SqlitePool, root: &RootConfig, walk_errors: u
 /// Current health snapshot for `root` (Unknown until its first scan).
 /// Read side of the state machine: tests observe through it, and the
 /// stacked degraded-mode-caching change consumes it in production to
-/// freeze maintenance and switch queue planning.
-#[allow(dead_code)]
+/// freeze maintenance (task 5.2) and switch queue planning (task 5.1).
 pub fn root_health(root: &Path) -> RootHealthState {
     let key = root.to_string_lossy().to_string();
     let map = ROOT_HEALTH.lock().unwrap_or_else(|e| e.into_inner());
@@ -343,6 +342,23 @@ pub fn root_health(root: &Path) -> RootHealthState {
             last_ok_at: None,
             last_scan_at: None,
         })
+}
+
+/// Test hook: force a root's health state. Degraded-mode tests simulate
+/// outages through the real state machine's read side without touching
+/// the filesystem or waiting for a scan interval.
+#[cfg(test)]
+pub fn set_health_for_test(root: &Path, state: RootHealth) {
+    let key = root.to_string_lossy().to_string();
+    let mut map = ROOT_HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(
+        key,
+        RootHealthState {
+            state,
+            last_ok_at: None,
+            last_scan_at: None,
+        },
+    );
 }
 
 /// Persisted per-root scan timestamps — the cross-process view the status

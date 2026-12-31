@@ -206,10 +206,12 @@ pub async fn feedback_handler(
             // again safely. Errors are logged, not fatal: the feedback is
             // recorded and the queue self-heals on the next read.
             let cfg = &state.config.sequencer;
+            let planning = crate::queue::PlanningCtx::from_state(&state);
             match body_event_type.as_str() {
                 "skip" => {
                     if let Err(e) =
-                        crate::queue::on_skip(&state.pool, &user.0.id, &track_id, cfg).await
+                        crate::queue::on_skip(&state.pool, &user.0.id, &track_id, cfg, &planning)
+                            .await
                     {
                         tracing::error!(error = %e, "queue feedback hook failed");
                     }
@@ -218,7 +220,8 @@ pub async fn feedback_handler(
                 }
                 "dislike" => {
                     if let Err(e) =
-                        crate::queue::on_dislike(&state.pool, &user.0.id, &track_id, cfg).await
+                        crate::queue::on_dislike(&state.pool, &user.0.id, &track_id, cfg, &planning)
+                            .await
                     {
                         tracing::error!(error = %e, "queue feedback hook failed");
                     }
