@@ -258,3 +258,66 @@ router + real `StreamCache` + real ffmpeg on sine fixtures):
 Quality gate at 3.2: `cargo test` **204 passed / 0 failed / 1 ignored**
 (203 + 1 new; the new test run 3× — stable); `cargo build` warnings
 **7** = baseline. No client changes ⇒ `npm test` not re-run.
+
+## Task 4.1 — Retention score (completed 2026-12-31)
+
+Implementation (design Decision 5) — new staged module **`src/retention.rs`**
+(file-level `allow(dead_code)` until 4.2 wires the eviction call site):
+- **`ScoreParams`** — flat inputs mapped from config at the call site:
+  newness/heat weights + `grace_days` from `[cache]`; signal magnitudes
+  (`completed_weight` 0.2, `like_weight` 1.0, `early_skip_weight` −1.0,
+  `skip_signal_cap` −2.0, early-skip thresholds) and the ~30-day half-life
+  from `[sequencer]` — one source of truth for the signal convention.
+- **Pure `retention_score(TrackSignals, ScoreParams)`** —
+  `W_n·newness + W_h·heat`:
+  - *Newness*: `MAX(file_sources.added_at)` (most recent library addition
+    wins), exponential ~90-day window via `sequencer::decay`.
+  - *Heat*: completed plays + persistent likes (last-write-wins per user
+    against `like_removed` by client time) positive; **early** skips
+    negative, per-track sum floored at `skip_signal_cap` (sequencer
+    convention), all decayed at the 30-day half-life.
+  - *Grace floor*: a track with **no history at all** warmed within
+    `grace_days` scores at least `newness_weight` — the **peak** newness
+    level, not the track's own decayed newness. Interpretation recorded:
+    the literal "own newness level" is a mathematical no-op (zero heat
+    already leaves `W_n·newness`), and the peak level is what makes both
+    spec scenarios hold — "Freshly warmed track is protected" covers old
+    albums the backlog trickle reaches **late** (zero history + old
+    added_at ⇒ would rank bottom), while "Old but loved track survives"
+    holds **outside** the grace window (floor expired ⇒ zero-heat old
+    track ranks below a recently played one).
+- **`score_tracks()` loader** — DB facts only: added_at per track,
+  completed plays, any-history set (unbounded — the floor exclusion),
+  early skips (filtered through the sequencer predicate), like folding,
+  registry `MAX(warmed_at)`. Signal queries drop events older than 10
+  half-lives (< 0.1% residual).
+- **Sequencer refactor:** `is_early_skip` flattened to
+  `(position, duration, max_ms, ratio)` + `pub(crate)` — retention reuses
+  the exact predicate; 8 call sites updated mechanically.
+
+Verification — 5 tests (4 pure/synthetic + 1 DB-backed):
+- `ordering_matches_newness_and_heat` — fresh > loved > stale, with exact
+  component values (2^(−1/90), 0.2·2^(−2/30)).
+- `early_skips_are_mildly_negative_and_capped` — 10-skip storm floors at
+  exactly −2.0; one skip > storm; a capped storm sinks a fresh track
+  below a stale clean one (documented convention).
+- `newborn_floor_applies_and_expires` — floor lifts a zero-history
+  newborn to 1.0 (raw 0.503 would lose to a 3-play loved track at 0.6);
+  grace expiry at 15 days reverts the ordering; any history excludes the
+  floor.
+- `weight_changes_shift_ordering` — heat_weight ×3 flips fresh-vs-loved;
+  newness_weight 0 zeroes the component.
+- `score_tracks_reads_database_state` — real DB: standing likes sum per
+  user, `like_removed` cancels, unknown ids score exactly 0, early-skip
+  negative lands in (−1.0, −0.9); full ordering asserted.
+
+Test-drafting lessons recorded: skip events at age 0 carry the **full**
+−1.0 weight (a single fresh skip outranks max newness ≈ 0.99 — the
+"mild preserves newness" claim is false under these weights and was
+dropped); `feedback_events.received_ts` is NOT NULL (test inserts must
+bind it).
+
+Quality gate at 4.1: `cargo test` **209 passed / 0 failed / 1 ignored**
+(204 + 5 new); `cargo build` warnings **7** = baseline (staged module
+covered by the file-level allow). No client changes ⇒ `npm test` not
+re-run.

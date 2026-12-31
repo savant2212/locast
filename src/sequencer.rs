@@ -200,19 +200,23 @@ pub(crate) fn decay(age_ms: i64, half_life_days: u64) -> f64 {
 /// Early skip = listened `< early_skip_max_ms` OR `< early_skip_ratio` of
 /// duration (base A). Unknown position => neutral (not early); unknown
 /// duration => the absolute threshold alone applies.
-fn is_early_skip(
+///
+/// Flat parameters (not `&SequencerConfig`) so the retention scorer
+/// (degraded-mode-caching) reuses the exact predicate.
+pub(crate) fn is_early_skip(
     position_ms: Option<i64>,
     duration_ms: Option<i64>,
-    cfg: &SequencerConfig,
+    early_skip_max_ms: i64,
+    early_skip_ratio: f64,
 ) -> bool {
     let Some(position) = position_ms else {
         return false;
     };
-    if position < cfg.early_skip_max_ms {
+    if position < early_skip_max_ms {
         return true;
     }
     match duration_ms {
-        Some(d) if d > 0 => (position as f64) < cfg.early_skip_ratio * (d as f64),
+        Some(d) if d > 0 => (position as f64) < early_skip_ratio * (d as f64),
         _ => false,
     }
 }
@@ -410,7 +414,12 @@ impl FeedbackRadioStrategy {
                 "dislike_removed" => sig.disliked = false,
                 "skip" => {
                     let duration = ev.duration_ms.or_else(|| duration_of(&ev.track_id));
-                    if is_early_skip(ev.listened_position_ms, duration, &cfg) {
+                    if is_early_skip(
+                        ev.listened_position_ms,
+                        duration,
+                        cfg.early_skip_max_ms,
+                        cfg.early_skip_ratio,
+                    ) {
                         let w = cfg.early_skip_weight
                             * decay(context.now_ms - ev.client_ts, cfg.decay_half_life_days);
                         sig.skip_sum += w;
@@ -535,7 +544,12 @@ impl FeedbackRadioStrategy {
             match ev.event_type.as_str() {
                 "skip" => {
                     let duration = ev.duration_ms.or_else(|| duration_of(&ev.track_id));
-                    let early = is_early_skip(ev.listened_position_ms, duration, cfg);
+                    let early = is_early_skip(
+                        ev.listened_position_ms,
+                        duration,
+                        cfg.early_skip_max_ms,
+                        cfg.early_skip_ratio,
+                    );
                     let discovery =
                         self.pick_was_discovery(events.selections, &ev.track_id, ev.client_ts);
                     stream.push(Item::Skip {
@@ -633,7 +647,12 @@ impl FeedbackRadioStrategy {
                         .get(&e.track_id)
                         .map(|&i| run.analysis.views[i].track.duration_ms)
                 });
-                is_early_skip(e.listened_position_ms, duration, &self.cfg)
+                is_early_skip(
+                    e.listened_position_ms,
+                    duration,
+                    self.cfg.early_skip_max_ms,
+                    self.cfg.early_skip_ratio,
+                )
             })
     }
 
@@ -1710,11 +1729,12 @@ mod tests {
         assert!((decay(-1000, 30) - 1.0).abs() < 1e-9, "future clamps");
 
         let cfg = SequencerConfig::default();
-        assert!(is_early_skip(Some(5_000), Some(60_000), &cfg), "<30s is early");
-        assert!(is_early_skip(Some(10_000), Some(100_000), &cfg), "<40% is early");
-        assert!(!is_early_skip(Some(35_000), Some(60_000), &cfg), "late skip");
-        assert!(!is_early_skip(None, Some(60_000), &cfg), "unknown position neutral");
-        assert!(is_early_skip(Some(5_000), None, &cfg), "absolute threshold alone");
+        let (mx, rt) = (cfg.early_skip_max_ms, cfg.early_skip_ratio);
+        assert!(is_early_skip(Some(5_000), Some(60_000), mx, rt), "<30s is early");
+        assert!(is_early_skip(Some(10_000), Some(100_000), mx, rt), "<40% is early");
+        assert!(!is_early_skip(Some(35_000), Some(60_000), mx, rt), "late skip");
+        assert!(!is_early_skip(None, Some(60_000), mx, rt), "unknown position neutral");
+        assert!(is_early_skip(Some(5_000), None, mx, rt), "absolute threshold alone");
 
         // Capped softmax: an extreme logit is pinned at the cap and the
         // excess redistributed; shares always sum to 1.

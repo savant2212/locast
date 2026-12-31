@@ -21,6 +21,7 @@ mod pathmeta;
 mod queue;
 mod ratelimit;
 mod repo;
+mod retention;
 mod sequencer;
 mod session;
 mod stream;
