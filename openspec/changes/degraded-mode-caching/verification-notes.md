@@ -140,3 +140,77 @@ server hook) and asserts:
 - no like/dislike (taste) feedback is invented by the error path.
 Result: **passed**; `npm test` (quality + cache + streamskip) all green; `npm run build`
 regenerates `static/app.js` (gitignored build artifact) with the fix included.
+
+## Task 3.1 — Fill-queue service (completed 2026-12-31)
+
+Implementation (design Decision 4):
+- **New module `src/warmset.rs`** — `FillService`: in-memory queue + dedupe
+  (`pending` set; a re-discovery during processing queues again so mid-job file
+  changes still warm the new version), worker pool of `fill_concurrency` tasks
+  (**the pool size is the concurrency cap** — each worker handles one track at
+  a time), shared pacing gate for the rate cap.
+  - `enqueue_discovered(&[track_id])` — indexer hook; no-op when
+    `warm_enabled=false`.
+  - `enqueue_backlog()` — resumable trickle: active tracks with an available
+    source, minus tracks already warm at the default rung (registry state),
+    newest additions first; re-derived from registry + catalog on every
+    restart, so a restart **resumes the remainder** (no persisted queue).
+  - `process()` — catalog-only source resolution (`sources_for_tracks` +
+    `preferred_source`), unreachable source ⇒ skip (re-offered by discovery
+    or restart backlog; fill never stalls on it), rate-paced start,
+    fill-lane job, counters (enqueued/started/completed/failed/skipped/
+    in_flight/max_in_flight — staged for the 6.2 status surface).
+  - Rate cap: job starts paced against a shared gate at
+    `fill_rate_limit` **source bytes/second** summed across workers (0 =
+    uncapped; default 256 KiB/s ⇒ the 27.6 GB backlog trickles over ~1–2
+    days as the design requires).
+- **Separate lane (Decision 4's core promise):** `StreamCache` gained a
+  dedicated `fill_sem` (`.with_fill_lane(n)`) and `fill_warm()` — an
+  awaitable fill-lane job returning `FillOutcome::{Warmed, AlreadyPresent,
+  Failed}`. `run_job` split into permit-acquisition + `run_job_permitted`
+  body shared by both lanes. Playback transcodes never queue behind fill.
+- **Indexer hook:** `Outcome::{Added,Updated}` now carry the track id;
+  `ScanReport.discovered` collects them; `scan_all_roots` /
+  `spawn_startup_scan` / `spawn_rescan_scheduler` (scheduled + poll + native
+  watcher paths) forward to `FillService::enqueue_discovered`. CLI rescan
+  passes `None` (separate process).
+- **Config (front-loads 6.1):** `[cache]` section — `warm_enabled`,
+  `fill_concurrency` (1), `fill_rate_limit` (256 KiB/s), `backlog_enabled`
+  (true), `watermark_pct` (90), `grace_days` (14), `newness_weight` /
+  `heat_weight` (1.0; staged for 4.x) — with startup validation
+  (concurrency > 0, watermark 1..=100, finite non-negative weights).
+- **main.rs wiring:** cache (+ fill lane + registry reconcile) and
+  `FillService` are built **before** the startup scan so first-scan
+  discoveries drive the trickle from t=0; `spawn()` + `enqueue_backlog()`
+  at startup.
+
+Verification — 6 new warmset tests + 1 new indexer test, all pass:
+- `discovery_enqueues_and_warms` — enqueue → fill → artifact on disk +
+  registry row (track id, bytes > 0).
+- `concurrency_cap_holds` — 3 tracks at concurrency 1 ⇒ `max_in_flight == 1`.
+- `rate_cap_paces_job_starts` — rate = size/2 B/s ⇒ elapsed-to-complete ≥
+  0.8× the 2s pacing gap (lower bound; encodes only add time).
+- `playback_never_waits_behind_fill` — fill mid-backlog with a 4s/job gap;
+  a playback-lane transcode (rung 64, different key) completes in < 3s and
+  fill is still trickling.
+- `restart_resumes_remaining_backlog` — 5 tracks, 2 registry-warm ⇒ backlog
+  = exactly the other 3; one more warmed ⇒ next "restart" resumes with 2.
+- `warm_disabled_makes_fill_a_noop` — flags gate enqueue + backlog.
+- `scan_reports_discovered_track_ids_for_fill` (indexer) — new file ⇒
+  discovered carries exactly one real track id; unchanged rescan ⇒ quiet;
+  changed file ⇒ re-reported. (First draft failed by design-knowledge:
+  untagged fixtures re-probe every scan per metadata-completion Decision 5,
+  masking the unchanged case — fixed with fully tagged fixtures.)
+
+**Boot smoke (temp config, port 18098, real instance untouched):** fresh DB,
+two tagged fixtures, default `[cache]` settings — startup scan discovered
+both tracks and the **fill trickle warmed both at rung 192** (registry rows
++ `.ogg` artifacts on disk) without any manual step; the discovery-trigger
+path drove it (backlog was empty pre-scan — first boot). Server listened,
+clean shutdown via port-scoped kill (the production instance on 18099 never
+touched).
+
+Quality gate at 3.1: `cargo test` **203 passed / 0 failed / 1 ignored**
+(196 + 7 new); `cargo build` warnings **7** = baseline (staged `FillStats` /
+`stats` / `queued` carry explicit `allow(dead_code)` until 6.2; dead
+`Processed` enum dropped, `Row` import moved to tests).

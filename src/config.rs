@@ -273,6 +273,83 @@ pub struct TranscodeConfig {
     pub timeout_secs: u64,
 }
 
+/// Warm-cache policy (change: degraded-mode-caching, design Decision 8).
+/// The budget reuses `[transcode] cache_dir` / `cache_max_mb`; this section
+/// governs the warm-set fill and (later tasks) ranked eviction.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct CacheConfig {
+    /// Master switch for warm-set maintenance: fill workers and the
+    /// startup backlog respect it.
+    #[serde(default = "default_warm_enabled")]
+    pub warm_enabled: bool,
+    /// Fill workers: each handles one track at a time, so this is the
+    /// fill concurrency cap (default 1 — the radio outranks the
+    /// reservoir).
+    #[serde(default = "default_fill_concurrency")]
+    pub fill_concurrency: usize,
+    /// Fill rate cap: source bytes per second summed across all workers;
+    /// 0 disables pacing. Protects the link serving the library mount.
+    #[serde(default = "default_fill_rate_limit")]
+    pub fill_rate_limit: u64,
+    /// Trickle the not-yet-warm catalog as an initial backlog on startup
+    /// (resumable: the remainder is re-derived from registry + catalog).
+    #[serde(default = "default_backlog_enabled")]
+    pub backlog_enabled: bool,
+    /// Eviction runs only when warm bytes exceed this percentage of the
+    /// budget (hysteresis against boundary flapping; consumed by the
+    /// Decision-5 eviction).
+    #[serde(default = "default_watermark_pct")]
+    pub watermark_pct: u32,
+    /// Tracks warmed within this many days and never played keep at least
+    /// their newness score — the newborn-trap guard (Decision 5).
+    #[serde(default = "default_grace_days")]
+    pub grace_days: u64,
+    /// Retention-score weights (Decision 5): library-addition recency and
+    /// decayed cross-user listening heat.
+    #[serde(default = "default_newness_weight")]
+    pub newness_weight: f64,
+    #[serde(default = "default_heat_weight")]
+    pub heat_weight: f64,
+}
+
+fn default_warm_enabled() -> bool {
+    true
+}
+fn default_fill_concurrency() -> usize {
+    1
+}
+fn default_fill_rate_limit() -> u64 {
+    256 * 1024 // 256 KiB/s of source: the 27.6 GB backlog trickles over ~1–2 days
+}
+fn default_backlog_enabled() -> bool {
+    true
+}
+fn default_watermark_pct() -> u32 {
+    90
+}
+fn default_grace_days() -> u64 {
+    14
+}
+fn default_newness_weight() -> f64 {
+    1.0
+}
+fn default_heat_weight() -> f64 {
+    1.0
+}
+fn default_cache_cfg() -> CacheConfig {
+    CacheConfig {
+        warm_enabled: default_warm_enabled(),
+        fill_concurrency: default_fill_concurrency(),
+        fill_rate_limit: default_fill_rate_limit(),
+        backlog_enabled: default_backlog_enabled(),
+        watermark_pct: default_watermark_pct(),
+        grace_days: default_grace_days(),
+        newness_weight: default_newness_weight(),
+        heat_weight: default_heat_weight(),
+    }
+}
+
 fn default_transcode_timeout_secs() -> u64 {
     600
 }
@@ -632,6 +709,8 @@ pub struct Config {
     pub quality: QualityConfig,
     #[serde(default = "default_transcode")]
     pub transcode: TranscodeConfig,
+    #[serde(default = "default_cache_cfg")]
+    pub cache: CacheConfig,
     #[serde(default)]
     pub backup: BackupConfig,
     #[serde(default)]
@@ -754,6 +833,7 @@ impl Default for Config {
             security: default_security(),
             quality: default_quality_cfg(),
             transcode: default_transcode(),
+            cache: default_cache_cfg(),
             backup: BackupConfig::default(),
             enrichment: EnrichmentConfig::default(),
             imports: ImportsConfig::default(),
@@ -845,6 +925,19 @@ impl Config {
         }
         if self.backup.dir.as_os_str().is_empty() {
             errors.push("backup.dir must not be empty".to_string());
+        }
+        // Warm-cache policy (change: degraded-mode-caching, Decision 8).
+        if self.cache.fill_concurrency == 0 {
+            errors.push("cache.fill_concurrency must be > 0".to_string());
+        }
+        if self.cache.watermark_pct == 0 || self.cache.watermark_pct > 100 {
+            errors.push("cache.watermark_pct must be in 1..=100".to_string());
+        }
+        if !self.cache.newness_weight.is_finite() || self.cache.newness_weight < 0.0 {
+            errors.push("cache.newness_weight must be finite and >= 0".to_string());
+        }
+        if !self.cache.heat_weight.is_finite() || self.cache.heat_weight < 0.0 {
+            errors.push("cache.heat_weight must be finite and >= 0".to_string());
         }
         // Snapshots must live outside every library root — an indexed
         // snapshot DB would be scanned as library content.

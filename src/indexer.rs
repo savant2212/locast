@@ -102,6 +102,10 @@ pub struct ScanReport {
     pub unchanged: usize,
     pub skipped: usize,
     pub errors: Vec<String>,
+    /// Track ids discovered as new/changed by this scan (deduped by the
+    /// consumer). The warm-set fill service consumes these as its
+    /// event-driven trigger (change: degraded-mode-caching, Decision 4).
+    pub discovered: Vec<String>,
 }
 
 fn now_ms() -> i64 {
@@ -400,8 +404,14 @@ pub async fn scan_root(pool: &SqlitePool, root: &RootConfig) -> ScanReport {
                 .replace('\\', "/");
             seen.insert(rel.clone());
             match scan_file(pool, root, &rel, &path).await {
-                Ok(Outcome::Added) => report.added += 1,
-                Ok(Outcome::Updated) => report.updated += 1,
+                Ok(Outcome::Added(track_id)) => {
+                    report.added += 1;
+                    report.discovered.push(track_id);
+                }
+                Ok(Outcome::Updated(track_id)) => {
+                    report.updated += 1;
+                    report.discovered.push(track_id);
+                }
                 Ok(Outcome::Unchanged) => report.unchanged += 1,
                 Err(err) => {
                     report.skipped += 1;
@@ -460,8 +470,12 @@ async fn mark_missing_unavailable(
 }
 
 enum Outcome {
-    Added,
-    Updated,
+    /// Source newly indexed; payload = the logical track id (fill hook:
+    /// change degraded-mode-caching, design Decision 4 — scan discoveries
+    /// enqueue warm-set fill).
+    Added(String),
+    /// Source changed (size/mtime/metadata); payload = track id.
+    Updated(String),
     Unchanged,
 }
 
@@ -630,7 +644,7 @@ async fn scan_file(
         .await
         .map_err(|e| format!("db mbid backfill {rel}: {e}"))?;
         let _ = old_fp;
-        return Ok(Outcome::Updated);
+        return Ok(Outcome::Updated(track_id));
     }
 
     let mut probed = probe(path)?;
@@ -694,7 +708,7 @@ async fn scan_file(
         }
         return Err(format!("db insert {rel}: {err}"));
     }
-    Ok(Outcome::Added)
+    Ok(Outcome::Added(track_id))
 }
 
 /// Scan all configured roots (used by startup background task and manual
@@ -705,11 +719,15 @@ pub async fn scan_all_roots(
     pool: &SqlitePool,
     roots: &[RootConfig],
     enrich: &crate::config::EnrichmentConfig,
+    fill: Option<&crate::warmset::FillService>,
 ) -> Vec<ScanReport> {
     let mut reports = Vec::new();
     for root in roots {
         let mode = root.watcher;
         let report = scan_root(pool, root).await;
+        if let Some(f) = fill {
+            f.enqueue_discovered(&report.discovered);
+        }
         tracing::info!(
             root = %root.path.display(),
             watcher = ?mode,
@@ -747,12 +765,13 @@ pub fn spawn_startup_scan(
     pool: SqlitePool,
     roots: Vec<RootConfig>,
     enrich: crate::config::EnrichmentConfig,
+    fill: Option<std::sync::Arc<crate::warmset::FillService>>,
 ) {
     if roots.is_empty() {
         return;
     }
     tokio::spawn(async move {
-        scan_all_roots(&pool, &roots, &enrich).await;
+        scan_all_roots(&pool, &roots, &enrich, fill.as_deref()).await;
     });
 }
 
@@ -803,6 +822,7 @@ pub fn spawn_rescan_scheduler(
     schedule_secs: u64,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     enrich: crate::config::EnrichmentConfig,
+    fill: Option<std::sync::Arc<crate::warmset::FillService>>,
 ) {
     if roots.is_empty() {
         return;
@@ -818,6 +838,7 @@ pub fn spawn_rescan_scheduler(
         let roots = roots.clone();
         let enrich = enrich.clone();
         let shutdown = shutdown.clone();
+        let fill = fill.clone();
         let period = std::time::Duration::from_secs(schedule_secs);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval_at(
@@ -830,7 +851,7 @@ pub fn spawn_rescan_scheduler(
                 if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                scan_all_roots(&pool, &roots, &enrich).await;
+                scan_all_roots(&pool, &roots, &enrich, fill.as_deref()).await;
             }
         });
     }
@@ -838,6 +859,7 @@ pub fn spawn_rescan_scheduler(
     for root in roots.clone() {
         let pool = pool.clone();
         let shutdown = shutdown.clone();
+        let fill = fill.clone();
         let poll = root.watcher == crate::config::WatcherMode::Poll
             || root.kind == crate::config::RootKind::Nas;
         if poll {
@@ -863,7 +885,10 @@ pub fn spawn_rescan_scheduler(
                     let now = dir_snapshot(&root.path);
                     if now != prev {
                         prev = now;
-                        scan_root(&pool, &root).await;
+                        let report = scan_root(&pool, &root).await;
+                        if let Some(f) = &fill {
+                            f.enqueue_discovered(&report.discovered);
+                        }
                     }
                 }
             });
@@ -906,8 +931,12 @@ pub fn spawn_rescan_scheduler(
                             }
                             let pool = pool.clone();
                             let root = root.clone();
+                            let fill = fill.clone();
                             handle.block_on(async move {
-                                scan_root(&pool, &root).await;
+                                let report = scan_root(&pool, &root).await;
+                                if let Some(f) = &fill {
+                                    f.enqueue_discovered(&report.discovered);
+                                }
                             });
                         }
                         Ok(Err(err)) => tracing::warn!(error = %err, "watcher event error"),
@@ -1026,7 +1055,7 @@ mod tests {
             watcher: crate::config::WatcherMode::Off,
             poll_interval_secs: 300,
         };
-        crate::indexer::scan_all_roots(&pool, &[cfg_root], &crate::config::EnrichmentConfig::default()).await;
+        crate::indexer::scan_all_roots(&pool, &[cfg_root], &crate::config::EnrichmentConfig::default(), None).await;
 
         let row: (Option<String>, Option<String>, Option<String>, Option<String>) =
             sqlx::query_as(
@@ -1094,7 +1123,7 @@ mod tests {
             watcher: crate::config::WatcherMode::Off,
             poll_interval_secs: 300,
         };
-        crate::indexer::scan_all_roots(&pool, &[cfg_root], &crate::config::EnrichmentConfig::default()).await;
+        crate::indexer::scan_all_roots(&pool, &[cfg_root], &crate::config::EnrichmentConfig::default(), None).await;
 
         // Both sources now sit on one surviving track; the donor is tombstoned.
         let (live, tombstoned): (i64, i64) = sqlx::query_as(
@@ -1155,7 +1184,7 @@ mod tests {
             watcher: WatcherMode::Off,
             poll_interval_secs: 300,
         }];
-        crate::indexer::scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default()).await;
+        crate::indexer::scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default(), None).await;
 
         let active: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM logical_tracks WHERE merged_into_id IS NULL",
@@ -1191,7 +1220,7 @@ mod tests {
         .await
         .unwrap();
         fs::remove_file(root.join("a.flac")).unwrap();
-        crate::indexer::scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default()).await;
+        crate::indexer::scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default(), None).await;
         let remaining: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM file_sources WHERE track_id = ? AND unavailable_at IS NULL",
         )
@@ -1244,7 +1273,7 @@ mod tests {
                 poll_interval_secs: 300,
             },
         ];
-        let reports = scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default()).await;
+        let reports = scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default(), None).await;
         let total_added: usize = reports.iter().map(|r| r.added).sum();
         let total_skipped: usize = reports.iter().map(|r| r.skipped).sum();
         assert_eq!(total_added, 2, "two good files across two roots");
@@ -1265,7 +1294,7 @@ mod tests {
         assert_eq!(rows[1].1, "Second Track");
 
         // Second scan: unchanged (no fingerprint recompute, no updates).
-        let reports2 = scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default()).await;
+        let reports2 = scan_all_roots(&pool, &roots, &crate::config::EnrichmentConfig::default(), None).await;
         let added2: usize = reports2.iter().map(|r| r.added).sum();
         let updated2: usize = reports2.iter().map(|r| r.updated).sum();
         let unchanged2: usize = reports2.iter().map(|r| r.unchanged).sum();
@@ -1612,6 +1641,7 @@ mod tests {
             3600,
             shutdown.clone(),
             crate::config::EnrichmentConfig::default(),
+            None,
         );
         tokio::time::sleep(std::time::Duration::from_millis(700)).await;
 
@@ -1859,6 +1889,68 @@ mod tests {
         let h = crate::indexer::root_health(&root);
         assert_eq!(h.state, crate::indexer::RootHealth::Ok);
         assert!(h.last_ok_at.expect("ok again") >= first_ok);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn scan_reports_discovered_track_ids_for_fill() {
+        // Change: degraded-mode-caching (Decision 4 trigger 1) — the scan
+        // reports exactly which tracks are new/changed so warm-set fill
+        // follows library change at trickle pace.
+        let dir = std::env::temp_dir().join(format!("locast-discovered-{}", Uuid::new_v4()));
+        let root = dir.join("r");
+        fs::create_dir_all(&root).unwrap();
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg = RootConfig {
+            path: root.clone(),
+            kind: crate::config::RootKind::Local,
+            watcher: WatcherMode::Off,
+            poll_interval_secs: 300,
+        };
+
+        // Empty root: nothing discovered.
+        let r0 = scan_root(&pool, &cfg).await;
+        assert!(r0.discovered.is_empty());
+
+        // Fully tagged fixture (untagged files re-probe on every scan by
+        // design — metadata-completion Decision 5 — which would mask the
+        // unchanged case this test needs).
+        let make_tagged = |duration_s: u32| {
+            let status = Command::new("ffmpeg")
+                .args([
+                    "-v", "error", "-y", "-f", "lavfi",
+                    "-i", &format!("sine=frequency=440:duration={duration_s}"),
+                    "-metadata", "title=Song",
+                    "-metadata", "artist=Artist A",
+                    "-metadata", "album=Album One",
+                    root.join("song.wav").to_str().unwrap(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+
+        // New file: the track id is reported exactly once.
+        make_tagged(1);
+        let r1 = scan_root(&pool, &cfg).await;
+        assert_eq!(r1.added, 1);
+        assert_eq!(r1.discovered.len(), 1, "new track reported for fill");
+        let track_id = r1.discovered[0].clone();
+        assert!(Uuid::parse_str(&track_id).is_ok(), "a real track id");
+
+        // Unchanged rescan: no discoveries (the fill hook stays quiet).
+        let r2 = scan_root(&pool, &cfg).await;
+        assert_eq!(r2.unchanged, 1);
+        assert!(r2.discovered.is_empty());
+
+        // Changed file: re-reported as an update (same track id).
+        make_tagged(2);
+        let r3 = scan_root(&pool, &cfg).await;
+        assert_eq!(r3.updated, 1);
+        assert_eq!(r3.discovered, vec![track_id]);
 
         std::fs::remove_dir_all(&dir).ok();
     }

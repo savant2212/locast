@@ -1,0 +1,680 @@
+//! Warm-set fill service (change: degraded-mode-caching, design Decision 4).
+//!
+//! Fill is a throttled, event-driven background queue that grows the
+//! host-local warm set:
+//!
+//! ```text
+//!   scan discovers new/changed file ──┐
+//!   (optional) startup backlog ───────┼──> fill queue ──> worker(s):
+//!   queue-head pre-warm (task 3.2,    ─┘                  concurrency = fill_concurrency,
+//!   the fast lane) bypasses this queue                    rate-capped, resumable
+//!                                                         v
+//!                                       artifact + registry row (fill lane)
+//!   streaming transcodes: separate lane — fill NEVER delays a playback request
+//! ```
+//!
+//! - **Event-driven, not batch:** the indexer reports exactly what is new
+//!   (`ScanReport::discovered`); warming follows library change at trickle
+//!   pace — no whole-library burst.
+//! - **Separate lane:** fill jobs run on the cache's dedicated fill
+//!   semaphore ([`crate::stream::StreamCache::fill_warm`]); playback
+//!   transcodes never queue behind fill.
+//! - **Resumable backlog:** the queue itself is in-memory, but the backlog
+//!   is re-derived after every restart from registry + catalog state
+//!   (active tracks minus tracks already warm at the default rung), so a
+//!   restart resumes the remaining trickle instead of restarting it.
+//! - **Rate cap:** job starts are paced against a shared gate at
+//!   `fill_rate_limit` source bytes/second (0 = uncapped), protecting the
+//!   link serving the library mount.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use sqlx::SqlitePool;
+use tokio::sync::Notify;
+
+/// Fill policy, mapped from the `[cache]` config section (Decision 8) plus
+/// the configured default quality rung.
+#[derive(Debug, Clone)]
+pub struct FillConfig {
+    /// Master switch: warm-set maintenance off ⇒ enqueues are no-ops.
+    pub warm_enabled: bool,
+    /// Trickle the not-yet-warm catalog on startup.
+    pub backlog_enabled: bool,
+    /// Fill workers; each handles one track at a time (the cap).
+    pub fill_concurrency: usize,
+    /// Source bytes per second summed across workers; 0 disables pacing.
+    pub fill_rate_limit: u64,
+    /// The quality rung the warm set holds (client default).
+    pub default_rung: u32,
+}
+
+/// Counters for the status surface (Decision 9) and the task-3.1 tests.
+// Staged API: consumed by the status surface (degraded-mode-caching task 6.2).
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
+pub struct FillStats {
+    pub enqueued: u64,
+    pub started: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    pub in_flight: usize,
+    pub max_in_flight: usize,
+    pub queue_len: usize,
+}
+
+pub struct FillService {
+    pool: SqlitePool,
+    cache: Arc<crate::stream::StreamCache>,
+    cfg: FillConfig,
+    local_roots: Vec<String>,
+    queue: Mutex<VecDeque<String>>,
+    /// Enqueued-but-not-yet-processed track ids: the dedupe set. A track
+    /// re-discovered while already queued is folded into the existing
+    /// entry; while being processed it queues again (the change may have
+    /// landed mid-job).
+    pending: Mutex<HashSet<String>>,
+    notify: Notify,
+    /// Shared pacing gate: the earliest allowed start of the next fill job.
+    pacing: Mutex<Instant>,
+    enqueued: AtomicU64,
+    started: AtomicU64,
+    completed: AtomicU64,
+    failed: AtomicU64,
+    skipped: AtomicU64,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+}
+
+impl FillService {
+    pub fn new(
+        pool: SqlitePool,
+        cache: Arc<crate::stream::StreamCache>,
+        cfg: FillConfig,
+        local_roots: Vec<String>,
+    ) -> Self {
+        Self {
+            pool,
+            cache,
+            cfg,
+            local_roots,
+            queue: Mutex::new(VecDeque::new()),
+            pending: Mutex::new(HashSet::new()),
+            notify: Notify::new(),
+            pacing: Mutex::new(Instant::now()),
+            enqueued: AtomicU64::new(0),
+            started: AtomicU64::new(0),
+            completed: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    /// Spawn the worker pool (`fill_concurrency` tasks). Workers live for
+    /// the process lifetime; each pops one track at a time, so the pool
+    /// size **is** the concurrency cap.
+    pub fn spawn(self: &Arc<Self>) {
+        let n = self.cfg.fill_concurrency.max(1);
+        for _ in 0..n {
+            let this = Arc::clone(self);
+            tokio::spawn(async move { this.worker().await });
+        }
+    }
+
+    /// Indexer hook (Decision 4 trigger 1): new/changed discoveries
+    /// enqueue for fill. Cheap and non-blocking; deduped against the
+    /// pending set. No-op when warming is disabled.
+    pub fn enqueue_discovered(&self, track_ids: &[String]) {
+        if !self.cfg.warm_enabled {
+            return;
+        }
+        let mut queue = self.queue.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap();
+        for id in track_ids {
+            if pending.insert(id.clone()) {
+                queue.push_back(id.clone());
+                self.enqueued.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        drop(pending);
+        drop(queue);
+        self.notify.notify_one();
+    }
+
+    /// Startup backlog (Decision 4 trigger 3): enqueue every active track
+    /// with an available source that is **not** already warm at the default
+    /// rung (registry state), newest additions first. Resumable by
+    /// construction: after a restart the remainder is re-derived from
+    /// registry + catalog. Returns the number enqueued.
+    pub async fn enqueue_backlog(&self) -> usize {
+        if !self.cfg.warm_enabled || !self.cfg.backlog_enabled {
+            return 0;
+        }
+        let catalog: Vec<(String,)> = match sqlx::query_as(
+            "SELECT t.id FROM logical_tracks t \
+             WHERE t.merged_into_id IS NULL \
+               AND EXISTS (SELECT 1 FROM file_sources s \
+                           WHERE s.track_id = t.id AND s.unavailable_at IS NULL) \
+             ORDER BY t.created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "fill backlog: catalog query failed");
+                return 0;
+            }
+        };
+        let warm: HashSet<String> = match crate::warmcache::registry_by_track(
+            &self.pool,
+            self.cfg.default_rung as i64,
+        )
+        .await
+        {
+            Ok(m) => m.into_keys().collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "fill backlog: registry query failed");
+                return 0;
+            }
+        };
+        let remaining: Vec<String> = catalog
+            .into_iter()
+            .map(|(id,)| id)
+            .filter(|id| !warm.contains(id))
+            .collect();
+        let count = remaining.len();
+        self.enqueue_discovered(&remaining);
+        if count > 0 {
+            tracing::info!(
+                enqueued = count,
+                warm = warm.len(),
+                rung = self.cfg.default_rung,
+                "fill backlog enqueued (resumable trickle)"
+            );
+        }
+        count
+    }
+
+    /// Worker loop: pop → process → repeat. The `Notify` permit semantics
+    /// make check-then-wait race-free (`notify_one` stores a permit).
+    async fn worker(self: Arc<Self>) {
+        loop {
+            let track_id = loop {
+                {
+                    let mut queue = self.queue.lock().unwrap();
+                    if let Some(id) = queue.pop_front() {
+                        break id;
+                    }
+                }
+                self.notify.notified().await;
+            };
+            // Clear the dedupe slot *before* processing: a re-discovery
+            // during the job must queue again (the file may have changed
+            // mid-transcode; the rerun warms the new version).
+            self.pending.lock().unwrap().remove(&track_id);
+            self.process(&track_id).await;
+        }
+    }
+
+    /// One fill attempt: resolve the preferred source from catalog state,
+    /// pace against the rate cap, run the cache-lane job.
+    async fn process(&self, track_id: &str) {
+        // Catalog resolution only (Decision 3 order); no source access yet.
+        let by_track = crate::dedupe::sources_for_tracks(
+            &self.pool,
+            &[track_id.to_string()],
+            &self.local_roots,
+        )
+        .await;
+        let Some(chosen) = crate::dedupe::preferred_source(
+            by_track.get(track_id).map(|v| v.as_slice()).unwrap_or_default(),
+        )
+        .cloned()
+        else {
+            // No playable source per catalog state: nothing to warm.
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let abs_path = std::path::Path::new(&chosen.root_path).join(&chosen.rel_path);
+        if !abs_path.is_file() {
+            // Unreachable source (root degraded/offline): the discovery
+            // trigger or the restart backlog re-offers the track; fill
+            // never stalls the queue on it (Decision 4's freeze shape).
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let version = crate::stream::source_version(&chosen);
+        let key = crate::stream::StreamCache::key(track_id, self.cfg.default_rung, &version);
+        let source = crate::stream::SourceChoice {
+            info: chosen,
+            abs_path,
+            source_version: version,
+        };
+
+        self.pace(source.info.size_bytes).await;
+        self.started.fetch_add(1, Ordering::Relaxed);
+        let n = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        self.max_in_flight.fetch_max(n, Ordering::Relaxed);
+        let result = self
+            .cache
+            .fill_warm(key, source, self.cfg.default_rung)
+            .await;
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        match result {
+            crate::stream::FillOutcome::Warmed => {
+                self.completed.fetch_add(1, Ordering::Relaxed);
+            }
+            crate::stream::FillOutcome::Failed(msg) => {
+                self.failed.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(track_id, error = %msg, "fill job failed");
+            }
+            crate::stream::FillOutcome::AlreadyPresent => {
+                // Playback/prefetch warmed this key first: nothing to do.
+                self.skipped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Rate cap (Decision 4): advance the shared gate by
+    /// `est_bytes / fill_rate_limit` and sleep until this job's slot.
+    /// Job starts stay spaced even with concurrency > 1.
+    async fn pace(&self, est_source_bytes: i64) {
+        if self.cfg.fill_rate_limit == 0 {
+            return;
+        }
+        let est = (est_source_bytes.max(0) as u64).max(1);
+        let gap = Duration::from_secs_f64(est as f64 / self.cfg.fill_rate_limit as f64);
+        let start = {
+            let mut next = self.pacing.lock().unwrap();
+            let now = Instant::now();
+            let slot = if *next > now { *next } else { now };
+            *next = slot + gap;
+            slot
+        };
+        let now = Instant::now();
+        if start > now {
+            tokio::time::sleep(start - now).await;
+        }
+    }
+
+    /// Counters (status surface, Decision 9; task-3.1 assertions).
+    // Staged API: task 6.2 wires the status surface; tests assert here.
+    #[allow(dead_code)]
+    pub fn stats(&self) -> FillStats {
+        FillStats {
+            enqueued: self.enqueued.load(Ordering::Relaxed),
+            started: self.started.load(Ordering::Relaxed),
+            completed: self.completed.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            skipped: self.skipped.load(Ordering::Relaxed),
+            in_flight: self.in_flight.load(Ordering::Relaxed),
+            max_in_flight: self.max_in_flight.load(Ordering::Relaxed),
+            queue_len: self.queue.lock().unwrap().len(),
+        }
+    }
+
+    /// Current queue contents (test/visibility aid).
+    // Staged API: task 6.2 wires the status surface; tests assert here.
+    #[allow(dead_code)]
+    pub fn queued(&self) -> Vec<String> {
+        self.queue.lock().unwrap().iter().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::Row;
+
+    struct Fixture {
+        dir: std::path::PathBuf,
+        root: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        pool: SqlitePool,
+        cache: Arc<crate::stream::StreamCache>,
+    }
+
+    async fn fixture(concurrency: usize, rate: u64) -> (Fixture, Arc<FillService>) {
+        let dir = std::env::temp_dir().join(format!("locast-warmset-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("music");
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&root).unwrap();
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cache = Arc::new(
+            crate::stream::StreamCache::new(&cache_dir, 64 * 1024 * 1024, 2, "opus", "ogg", 600)
+                .unwrap()
+                .with_fill_lane(concurrency)
+                .with_registry(pool.clone()),
+        );
+        let local_roots = vec![root.to_string_lossy().to_string()];
+        let f = Fixture {
+            dir: dir.clone(),
+            root: root.clone(),
+            cache_dir,
+            pool: pool.clone(),
+            cache: Arc::clone(&cache),
+        };
+        let fill = Arc::new(FillService::new(
+            pool,
+            cache,
+            FillConfig {
+                warm_enabled: true,
+                backlog_enabled: true,
+                fill_concurrency: concurrency,
+                fill_rate_limit: rate,
+                default_rung: 192,
+            },
+            local_roots,
+        ));
+        (f, fill)
+    }
+
+    async fn wait_until(cond: impl Fn() -> bool, what: &str) {
+        let start = std::time::Instant::now();
+        while !cond() {
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "timeout waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn source_size(pool: &SqlitePool, track_id: &str) -> i64 {
+        let row = sqlx::query("SELECT size_bytes FROM file_sources WHERE track_id = ?")
+            .bind(track_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        row.try_get::<i64, _>("size_bytes").unwrap()
+    }
+
+    #[tokio::test]
+    async fn discovery_enqueues_and_warms() {
+        let (f, fill) = fixture(1, 0).await; // rate 0: no pacing
+        crate::testkit::seed_playable_track(
+            &f.pool,
+            &f.root,
+            "t1",
+            "s1",
+            "one.wav",
+            "Track One",
+            "Artist A",
+            1,
+        )
+        .await;
+        fill.spawn();
+        fill.enqueue_discovered(&["t1".to_string()]);
+        wait_until(|| fill.stats().completed == 1, "fill completes").await;
+
+        // The artifact exists on disk and in the registry.
+        let (n, bytes) = crate::warmcache::stats(&f.pool).await.unwrap();
+        assert_eq!(n, 1, "one registry row");
+        assert!(bytes > 0, "artifact has bytes");
+        let ids: Vec<(String,)> =
+            sqlx::query_as("SELECT track_id FROM cache_artifacts").fetch_all(&f.pool).await.unwrap();
+        assert_eq!(ids[0].0, "t1");
+        assert_eq!(fill.stats().max_in_flight, 1);
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn concurrency_cap_holds() {
+        // fill_concurrency = 1: three tracks, strictly one job at a time.
+        let (f, fill) = fixture(1, 0).await;
+        for i in 0..3 {
+            crate::testkit::seed_playable_track(
+                &f.pool,
+                &f.root,
+                &format!("t{i}"),
+                &format!("s{i}"),
+                &format!("a{i}.wav"),
+                &format!("Track {i}"),
+                "Artist",
+                1,
+            )
+            .await;
+        }
+        fill.spawn();
+        fill.enqueue_discovered(&["t0".to_string(), "t1".to_string(), "t2".to_string()]);
+        wait_until(|| fill.stats().completed == 3, "all fills complete").await;
+        assert_eq!(
+            fill.stats().max_in_flight, 1,
+            "concurrency 1 ⇒ never more than one job in flight"
+        );
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn rate_cap_paces_job_starts() {
+        let (f, fill) = fixture(1, 0).await;
+        crate::testkit::seed_playable_track(&f.pool, &f.root, "t1", "s1", "a.wav", "One", "A", 1).await;
+        crate::testkit::seed_playable_track(&f.pool, &f.root, "t2", "s2", "b.wav", "Two", "A", 1).await;
+        let size = source_size(&f.pool, "t1").await;
+        assert!(size > 1000, "fixture has a measurable size: {size}");
+        // Rebuild with a rate that forces a ≥2s gap between starts.
+        drop(fill);
+        let rate = (size / 2).max(1) as u64;
+        let (_f2, fill) = fixture_with_rate(&f, 1, rate).await;
+        fill.spawn();
+        let start = Instant::now();
+        fill.enqueue_discovered(&["t1".to_string(), "t2".to_string()]);
+        wait_until(|| fill.stats().completed == 2, "paced fills complete").await;
+        let elapsed = start.elapsed();
+        let gap = Duration::from_secs_f64(size as f64 / rate as f64);
+        let threshold = Duration::from_secs_f64(gap.as_secs_f64() * 0.8);
+        assert!(
+            elapsed >= threshold,
+            "rate cap respected: elapsed {elapsed:?} vs gap {gap:?}"
+        );
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    /// Second FillService over the same fixture (rate differs per test).
+    async fn fixture_with_rate(f: &Fixture, concurrency: usize, rate: u64) -> (Fixture, Arc<FillService>) {
+        let fill = Arc::new(FillService::new(
+            f.pool.clone(),
+            Arc::clone(&f.cache),
+            FillConfig {
+                warm_enabled: true,
+                backlog_enabled: true,
+                fill_concurrency: concurrency,
+                fill_rate_limit: rate,
+                default_rung: 192,
+            },
+            vec![f.root.to_string_lossy().to_string()],
+        ));
+        (
+            Fixture {
+                dir: f.dir.clone(),
+                root: f.root.clone(),
+                cache_dir: f.cache_dir.clone(),
+                pool: f.pool.clone(),
+                cache: Arc::clone(&f.cache),
+            },
+            fill,
+        )
+    }
+
+    #[tokio::test]
+    async fn playback_never_waits_behind_fill() {
+        // Slow trickle: gap = 4s per job. A playback-lane transcode must
+        // complete while fill is mid-backlog.
+        let (f, _fill0) = fixture(1, 0).await;
+        for i in 0..3 {
+            crate::testkit::seed_playable_track(
+                &f.pool,
+                &f.root,
+                &format!("t{i}"),
+                &format!("s{i}"),
+                &format!("a{i}.wav"),
+                &format!("Track {i}"),
+                "Artist",
+                1,
+            )
+            .await;
+        }
+        let size = source_size(&f.pool, "t0").await;
+        let (_f2, fill) = fixture_with_rate(&f, 1, (size / 4).max(1) as u64).await;
+        fill.spawn();
+        fill.enqueue_discovered(&["t0".to_string(), "t1".to_string(), "t2".to_string()]);
+        wait_until(|| fill.stats().started >= 1, "fill first job starts").await;
+
+        // Playback lane: transcode t0 at rung 64 (a different cache key
+        // than the fill job's 192) while fill is paced.
+        let by_track = crate::dedupe::sources_for_tracks(
+            &f.pool,
+            &["t0".to_string()],
+            &[f.root.to_string_lossy().to_string()],
+        )
+        .await;
+        let chosen =
+            crate::dedupe::preferred_source(by_track.get("t0").unwrap()).unwrap().clone();
+        let version = crate::stream::source_version(&chosen);
+        let source = crate::stream::SourceChoice {
+            info: chosen,
+            abs_path: f.root.join("a0.wav"),
+            source_version: version.clone(),
+        };
+        let key = crate::stream::StreamCache::key("t0", 64, &version);
+        let t0 = Instant::now();
+        let (_ticket, _path, _size) = f.cache.get_or_transcode(&key, &source, 64).await.unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "playback transcode completed in {elapsed:?} — never behind fill pacing (gap 4s)"
+        );
+        // Fill is still mid-backlog: not everything completed yet.
+        assert!(
+            fill.stats().completed < 3,
+            "fill still trickling: {:?}",
+            fill.stats()
+        );
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn restart_resumes_remaining_backlog() {
+        let (f, _fill) = fixture(1, 0).await;
+        for i in 0..5 {
+            crate::testkit::seed_playable_track(
+                &f.pool,
+                &f.root,
+                &format!("t{i}"),
+                &format!("s{i}"),
+                &format!("a{i}.wav"),
+                &format!("Track {i}"),
+                "Artist",
+                1,
+            )
+            .await;
+        }
+        // Simulate prior warm: registry rows for t1, t2 (files need not
+        // exist — the backlog reads registry + catalog state only).
+        for t in ["t1", "t2"] {
+            crate::warmcache::insert_artifact(
+                &f.pool,
+                &crate::warmcache::ArtifactRow {
+                    cache_key: format!("{t}-192-{}", "ab".repeat(32)),
+                    track_id: t.to_string(),
+                    quality: 192,
+                    source_version: "ab".repeat(32),
+                    size_bytes: 10,
+                    path: format!("/cache/{t}.ogg"),
+                    warmed_at: 1,
+                    last_served_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        // "Restart": a fresh service re-derives the remainder.
+        let fill = Arc::new(FillService::new(
+            f.pool.clone(),
+            Arc::clone(&f.cache),
+            FillConfig {
+                warm_enabled: true,
+                backlog_enabled: true,
+                fill_concurrency: 1,
+                fill_rate_limit: 0,
+                default_rung: 192,
+            },
+            vec![f.root.to_string_lossy().to_string()],
+        ));
+        let n = fill.enqueue_backlog().await;
+        assert_eq!(n, 3, "t0, t3, t4 remain (t1, t2 already warm)");
+        let mut queued = fill.queued();
+        queued.sort();
+        assert_eq!(
+            queued,
+            vec!["t0".to_string(), "t3".to_string(), "t4".to_string()]
+        );
+
+        // t3 warms in the meantime; the next restart resumes with t0, t4.
+        crate::warmcache::insert_artifact(
+            &f.pool,
+            &crate::warmcache::ArtifactRow {
+                cache_key: format!("t3-192-{}", "cd".repeat(32)),
+                track_id: "t3".to_string(),
+                quality: 192,
+                source_version: "cd".repeat(32),
+                size_bytes: 10,
+                path: "/cache/t3.ogg".to_string(),
+                warmed_at: 1,
+                last_served_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        let fill2 = Arc::new(FillService::new(
+            f.pool.clone(),
+            Arc::clone(&f.cache),
+            FillConfig {
+                warm_enabled: true,
+                backlog_enabled: true,
+                fill_concurrency: 1,
+                fill_rate_limit: 0,
+                default_rung: 192,
+            },
+            vec![f.root.to_string_lossy().to_string()],
+        ));
+        assert_eq!(fill2.enqueue_backlog().await, 2);
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn warm_disabled_makes_fill_a_noop() {
+        let (f, _fill) = fixture(1, 0).await;
+        crate::testkit::seed_playable_track(&f.pool, &f.root, "t1", "s1", "a.wav", "One", "A", 1).await;
+        let fill = Arc::new(FillService::new(
+            f.pool.clone(),
+            Arc::clone(&f.cache),
+            FillConfig {
+                warm_enabled: false,
+                backlog_enabled: true,
+                fill_concurrency: 1,
+                fill_rate_limit: 0,
+                default_rung: 192,
+            },
+            vec![f.root.to_string_lossy().to_string()],
+        ));
+        fill.spawn();
+        fill.enqueue_discovered(&["t1".to_string()]);
+        assert_eq!(fill.enqueue_backlog().await, 0);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let s = fill.stats();
+        assert_eq!(s.enqueued, 0);
+        assert_eq!(s.queue_len, 0);
+        assert_eq!(s.completed, 0);
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+}

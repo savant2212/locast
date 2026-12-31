@@ -12,7 +12,7 @@
 
 ## 3. Warm-set fill
 
-- [ ] 3.1 Fill-queue service: scan-discovery trigger (indexer hook enqueues new/changed sources), optional initial backlog trickle resumed from registry + catalog state after restart, bounded fill concurrency (default 1) with a configurable rate cap, on a lane that never blocks playback transcodes. Verify: integration tests — discovery enqueues; concurrency/rate caps hold under load assertions; a simulated playback request completes while fill is mid-backlog; restart resumes the remaining backlog.
+- [x] 3.1 Fill-queue service: scan-discovery trigger (indexer hook enqueues new/changed sources), optional initial backlog trickle resumed from registry + catalog state after restart, bounded fill concurrency (default 1) with a configurable rate cap, on a lane that never blocks playback transcodes. Verify: integration tests — discovery enqueues; concurrency/rate caps hold under load assertions; a simulated playback request completes while fill is mid-backlog; restart resumes the remaining backlog.
 - [ ] 3.2 Wire the queue-head pre-warm hook: on refill, upcoming #1/#2 trigger fast-lane pre-warm at the default rung (completing Decision 4's orphaned hook); already Ready/in-flight keys are no-ops. Verify: integration test — refilling a queue pre-warms exactly the head tracks; repeated refills do not duplicate jobs.
 
 ## 4. Eviction and scoring

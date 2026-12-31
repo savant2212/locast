@@ -28,6 +28,7 @@ mod stream;
 mod testkit;
 mod ui;
 mod warmcache;
+mod warmset;
 mod webauthn;
 
 use std::net::SocketAddr;
@@ -329,7 +330,7 @@ async fn cli_dispatch(cfg: &config::Config, args: &[String]) -> anyhow::Result<O
                 println!("no library_roots configured; nothing to scan");
                 return Ok(Some(()));
             }
-            for report in indexer::scan_all_roots(&pool, &cfg.library_roots, &cfg.enrichment).await {
+            for report in indexer::scan_all_roots(&pool, &cfg.library_roots, &cfg.enrichment, None).await {
                 println!(
                     "added={} updated={} unchanged={} skipped={} errors={}",
                     report.added, report.updated, report.unchanged, report.skipped, report.errors.len()
@@ -672,10 +673,55 @@ async fn main() -> anyhow::Result<()> {
     let enrich_client = enrich::HttpMetaClient::new(&cfg.enrichment)?;
     let enrich_worker = enrich::Worker::new(pool.clone(), cfg.enrichment.clone(), enrich_client);
     let _enrich_handle = enrich_worker.spawn();
+
+    // Warm-set fill service (change: degraded-mode-caching, Decision 4):
+    // built before the startup scan so the scan's discoveries drive the
+    // trickle from t=0. Fill runs on the cache's dedicated lane — playback
+    // transcodes never wait behind it.
+    let local_roots: Vec<String> = cfg
+        .library_roots
+        .iter()
+        .filter(|r| r.kind == config::RootKind::Local)
+        .map(|r| r.path.to_string_lossy().to_string())
+        .collect();
+    let stream_cache = std::sync::Arc::new(
+        stream::StreamCache::new(
+            &cfg.transcode.cache_dir,
+            cfg.transcode.cache_max_mb.saturating_mul(1024 * 1024),
+            cfg.transcode.concurrency,
+            &cfg.quality.codec,
+            &cfg.quality.container,
+            cfg.transcode.timeout_secs,
+        )
+        .map_err(|e| anyhow::anyhow!("transcode cache {}: {e}", cfg.transcode.cache_dir.display()))?
+        .with_registry(pool.clone())
+        .with_fill_lane(cfg.cache.fill_concurrency.max(1)),
+    );
+    // Registry reconciliation (change: degraded-mode-caching, Decision 2):
+    // adopt unregistered artifacts, drop dead rows, sweep orphans.
+    stream_cache.reconcile_registry().await;
+    let fill = std::sync::Arc::new(warmset::FillService::new(
+        pool.clone(),
+        std::sync::Arc::clone(&stream_cache),
+        warmset::FillConfig {
+            warm_enabled: cfg.cache.warm_enabled,
+            backlog_enabled: cfg.cache.backlog_enabled,
+            fill_concurrency: cfg.cache.fill_concurrency.max(1),
+            fill_rate_limit: cfg.cache.fill_rate_limit,
+            default_rung: cfg.quality.default_level,
+        },
+        local_roots.clone(),
+    ));
+    fill.spawn();
+    // Resumable backlog: the remainder is re-derived from registry +
+    // catalog state on every restart (Decision 4).
+    fill.enqueue_backlog().await;
+
     indexer::spawn_startup_scan(
         pool.clone(),
         cfg.library_roots.clone(),
         cfg.enrichment.clone(),
+        Some(std::sync::Arc::clone(&fill)),
     );
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     indexer::spawn_rescan_scheduler(
@@ -684,14 +730,9 @@ async fn main() -> anyhow::Result<()> {
         cfg.rescan.schedule_secs,
         shutdown.clone(),
         cfg.enrichment.clone(),
+        Some(std::sync::Arc::clone(&fill)),
     );
 
-    let local_roots: Vec<String> = cfg
-        .library_roots
-        .iter()
-        .filter(|r| r.kind == config::RootKind::Local)
-        .map(|r| r.path.to_string_lossy().to_string())
-        .collect();
     let webauthn_ctx = match webauthn::WebauthnContext::build(&cfg) {
         Ok(c) => Some(c),
         Err(err) => {
@@ -707,21 +748,6 @@ async fn main() -> anyhow::Result<()> {
         cfg.security.stream_rate_per_min as usize,
         60,
     ));
-    let stream_cache = std::sync::Arc::new(
-        stream::StreamCache::new(
-            &cfg.transcode.cache_dir,
-            cfg.transcode.cache_max_mb.saturating_mul(1024 * 1024),
-            cfg.transcode.concurrency,
-            &cfg.quality.codec,
-            &cfg.quality.container,
-            cfg.transcode.timeout_secs,
-        )
-        .map_err(|e| anyhow::anyhow!("transcode cache {}: {e}", cfg.transcode.cache_dir.display()))?
-        .with_registry(pool.clone()),
-    );
-    // Registry reconciliation (change: degraded-mode-caching, Decision 2):
-    // adopt unregistered artifacts, drop dead rows, sweep orphans.
-    stream_cache.reconcile_registry().await;
     let state = AppState {
         pool: pool.clone(),
         roots: cfg.library_roots.clone(),

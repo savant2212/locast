@@ -122,6 +122,20 @@ impl std::fmt::Display for StreamError {
 
 // ------------------------------------------------------------- cache entry
 
+/// Outcome of one fill-lane attempt ([`StreamCache::fill_warm`]).
+#[derive(Debug)]
+pub enum FillOutcome {
+    /// The job ran and the artifact reached Ready (or pressure policy
+    /// evicted it right after — the artifact existed).
+    Warmed,
+    /// The key was already present (Ready/in-flight): playback and the
+    /// head pre-warm keep priority; nothing was done.
+    AlreadyPresent,
+    /// The transcode job failed (ffmpeg error/timeout); the entry was
+    /// dropped, so the next trigger retries.
+    Failed(String),
+}
+
 #[derive(Debug, Clone)]
 enum Status {
     Pending,
@@ -271,7 +285,12 @@ where
 pub struct StreamCache {
     dir: PathBuf,
     max_bytes: u64,
+    /// Playback lane: whole-file transcodes serving stream requests.
     sem: Semaphore,
+    /// Fill lane (change: degraded-mode-caching, Decision 4): warm-set
+    /// background jobs. A separate semaphore so fill NEVER delays a
+    /// playback request and playback never queues behind fill.
+    fill_sem: Semaphore,
     entries: Mutex<HashMap<String, Arc<Entry>>>,
     jobs_started: std::sync::atomic::AtomicUsize,
     /// ffmpeg encoder name for the configured codec (opus → libopus).
@@ -341,6 +360,7 @@ impl StreamCache {
             dir: dir.to_path_buf(),
             max_bytes,
             sem: Semaphore::new(concurrency.max(1)),
+            fill_sem: Semaphore::new(1),
             entries: Mutex::new(entries),
             jobs_started: std::sync::atomic::AtomicUsize::new(0),
             encoder,
@@ -356,6 +376,14 @@ impl StreamCache {
     /// Decision 2): registry rows mirror the on-disk cache lifecycle.
     pub fn with_registry(mut self, pool: SqlitePool) -> Self {
         self.registry = Some(pool);
+        self
+    }
+
+    /// Size the fill lane (change: degraded-mode-caching, Decision 4):
+    /// `cache.fill_concurrency`. Call before any fill job starts; the
+    /// default is 1.
+    pub fn with_fill_lane(mut self, concurrency: usize) -> Self {
+        self.fill_sem = Semaphore::new(concurrency.max(1));
         self
     }
 
@@ -470,6 +498,38 @@ impl StreamCache {
         self.spawn_job(key.to_string(), job_entry, source.clone(), quality);
     }
 
+    /// Fill-lane warm (change: degraded-mode-caching, Decision 4): runs the
+    /// transcode job on the **dedicated fill semaphore** — playback
+    /// transcodes never wait behind fill. Awaits settlement so the fill
+    /// worker can track in-flight state, counters, and the backlog trickle.
+    pub async fn fill_warm(
+        self: &Arc<Self>,
+        key: String,
+        source: SourceChoice,
+        quality: u32,
+    ) -> FillOutcome {
+        let entry = {
+            let mut entries = self.entries.lock().unwrap();
+            if entries.contains_key(&key) {
+                // Ready/in-flight already: playback and the head pre-warm
+                // keep priority for this key.
+                return FillOutcome::AlreadyPresent;
+            }
+            let e = Entry::pending();
+            entries.insert(key.clone(), Arc::clone(&e));
+            e
+        };
+        let _permit = self.fill_sem.acquire().await.expect("fill semaphore closed");
+        self.run_job_permitted(key, Arc::clone(&entry), source, quality)
+            .await;
+        match entry.status() {
+            Status::Failed(msg) => FillOutcome::Failed(msg),
+            // Ready — or evicted by pressure policy mid-job (the artifact
+            // existed; eviction is policy, not failure).
+            _ => FillOutcome::Warmed,
+        }
+    }
+
     /// The transcode job: bounded concurrency, temp file, atomic rename,
     /// status settlement, then limit enforcement.
     async fn run_job(
@@ -484,6 +544,21 @@ impl StreamCache {
             .acquire()
             .await
             .expect("cache semaphore closed");
+        self.run_job_permitted(key, entry, source, quality).await;
+    }
+
+    /// The job body; the caller holds the lane permit — the playback
+    /// semaphore via [`run_job`](Self::run_job), or the dedicated fill
+    /// semaphore via [`fill_warm`](Self::fill_warm) (design Decision 4:
+    /// fill NEVER delays a playback request, and playback never queues
+    /// behind fill).
+    async fn run_job_permitted(
+        self: &Arc<Self>,
+        key: String,
+        entry: Arc<Entry>,
+        source: SourceChoice,
+        quality: u32,
+    ) {
         self.jobs_started.fetch_add(1, Ordering::Relaxed);
 
         // Temp file carries the artifact extension so ffmpeg picks the
