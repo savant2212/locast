@@ -1357,6 +1357,84 @@ default_level = 192
     }
 
     #[test]
+    fn cache_section_defaults_apply() {
+        // No [cache] section: every knob takes its design default
+        // (change: degraded-mode-caching, Decision 8).
+        let cfg: Config = toml::from_str(&valid_toml()).expect("parse");
+        cfg.validate().expect("validate");
+        let c = &cfg.cache;
+        assert!(c.warm_enabled);
+        assert_eq!(c.fill_concurrency, 1);
+        assert_eq!(c.fill_rate_limit, 256 * 1024);
+        assert!(c.backlog_enabled);
+        assert_eq!(c.watermark_pct, 90);
+        assert_eq!(c.grace_days, 14);
+        assert_eq!(c.newness_weight, 1.0);
+        assert_eq!(c.heat_weight, 1.0);
+
+        // Explicit values override; unspecified keys keep defaults.
+        let toml = format!(
+            "{}\n[cache]\nfill_concurrency = 2\nwatermark_pct = 80\n",
+            valid_toml()
+        );
+        let cfg: Config = toml::from_str(&toml).expect("parse");
+        cfg.validate().expect("validate");
+        assert_eq!(cfg.cache.fill_concurrency, 2);
+        assert_eq!(cfg.cache.watermark_pct, 80);
+        assert_eq!(cfg.cache.fill_rate_limit, 256 * 1024);
+        assert!(cfg.cache.warm_enabled);
+    }
+
+    #[test]
+    fn cache_invalid_values_rejected() {
+        let mut cfg = Config::default();
+        cfg.library_roots.push(RootConfig {
+            path: PathBuf::from("/srv/music"),
+            kind: RootKind::Local,
+            watcher: WatcherMode::Native,
+            poll_interval_secs: 300,
+        });
+        cfg.webauthn = Some(WebauthnConfig {
+            rp_id: "radio.example.com".to_string(),
+            origins: vec!["https://radio.example.com".to_string()],
+        });
+
+        cfg.cache.fill_concurrency = 0;
+        let err = cfg.validate().expect_err("zero fill workers rejected");
+        assert!(err.to_string().contains("cache.fill_concurrency"));
+        cfg.cache.fill_concurrency = 1;
+
+        cfg.cache.watermark_pct = 0;
+        let err = cfg.validate().expect_err("zero watermark rejected");
+        assert!(err.to_string().contains("cache.watermark_pct"));
+        cfg.cache.watermark_pct = 101;
+        let err = cfg.validate().expect_err("over-100 watermark rejected");
+        assert!(err.to_string().contains("cache.watermark_pct"));
+        cfg.cache.watermark_pct = 90;
+
+        cfg.cache.newness_weight = -1.0;
+        let err = cfg.validate().expect_err("negative newness weight rejected");
+        assert!(err.to_string().contains("cache.newness_weight"));
+        cfg.cache.newness_weight = f64::NAN;
+        let err = cfg.validate().expect_err("NaN newness weight rejected");
+        assert!(err.to_string().contains("cache.newness_weight"));
+        cfg.cache.newness_weight = 1.0;
+
+        cfg.cache.heat_weight = -0.5;
+        let err = cfg.validate().expect_err("negative heat weight rejected");
+        assert!(err.to_string().contains("cache.heat_weight"));
+        cfg.cache.heat_weight = 1.0;
+
+        // Legal edge values stay legal: 0 rate cap = no pacing, 0 grace
+        // days = no newborn floor, both switches independently off.
+        cfg.cache.fill_rate_limit = 0;
+        cfg.cache.grace_days = 0;
+        cfg.cache.warm_enabled = false;
+        cfg.cache.backlog_enabled = false;
+        cfg.validate().expect("legal edges accepted");
+    }
+
+    #[test]
     fn unknown_field_is_rejected() {
         let toml = valid_toml() + "\nnope = 1\n";
         let err = toml::from_str::<Config>(&toml).expect_err("deny unknown fields");

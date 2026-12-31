@@ -485,3 +485,47 @@ Verification:
 Quality gate at 5.2: `cargo test` **217 passed / 0 failed / 1 ignored**
 (215 + 2 new); `cargo build` warnings **7** = baseline. No client
 changes ⇒ `npm test` not re-run.
+
+## Task 6.1 — Config section, validation, real-instance budget (completed 2026-12-31)
+
+State found: the `[cache]` section and its startup validation already
+existed (staged by the earlier warm-set tasks): `fill_concurrency > 0`,
+`watermark_pct ∈ 1..=100`, both score weights finite ≥ 0; bools and the
+legal zero-edges (`fill_rate_limit = 0` = no pacing, `grace_days = 0` =
+no newborn floor) need no checks. What was missing: **tests** and the
+**real-instance config**.
+
+- **Config tests added:** `cache_section_defaults_apply` (omitted
+  section ⇒ every design default; explicit keys override, the rest keep
+  defaults) and `cache_invalid_values_rejected` (zero workers, watermark
+  0/101, negative and **NaN** weights rejected with the right key names;
+  legal edges accepted). Caught one test bug en route (missing weight
+  reset before the legal-edges check).
+- **Real-instance config** (`…/T/opencode/locast-realmusic/locast.toml`):
+  the file the live instance was started with had been **lost** (the
+  process loaded it Monday and kept running); reconstructed from
+  `backups/locast.toml` + log evidence (root `/Volumes/music`, port
+  18099, webauthn rp_id `localhost` — the DB holds 2 passkey
+  credentials, so the section is mandatory). Per design Decision 8 the
+  budget moved off the system temp dir: `cache_dir` →
+  `~/Library/Application Support/locast/cache` (created; persistent
+  host disk), `cache_max_mb` 4096 → **20480**. The old temp-dir cache
+  holds one Dec-28 artifact; it stays put (harmless orphan, the drill's
+  fresh cache dir starts clean).
+
+Verification (real instance untouched — the live process keeps its
+in-memory config):
+- **Smoke A:** new binary + the **real toml as-is** (`LOCAST_DB`
+  redirected): loads, validates, opens the DB, fails only at the
+  `:18099` bind the live instance holds — the real file is valid under
+  the new binary end-to-end.
+- **Smoke B:** config copy (port `:18098`, temp DB; real root + real
+  persistent `cache_dir`) — full boot, "locast listening addr=
+  127.0.0.1:18098", process killed cleanly, port released, artifacts
+  cleaned. The persistent cache dir stays empty (temp DB = empty
+  catalog = nothing to fill): the warm set itself builds during the
+  7.1 drill against the real DB.
+
+Quality gate at 6.1: `cargo test` **219 passed / 0 failed / 1 ignored**
+(217 + 2 new); `cargo build` warnings **7** = baseline. No client
+changes ⇒ `npm test` not re-run.
