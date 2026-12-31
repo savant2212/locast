@@ -102,10 +102,9 @@ Transcode robustness: `transcode.concurrency` (default 2) bounds parallel
 ffmpeg jobs, and `transcode.timeout_secs` (default 600) kills a hung
 encoder so it can never leak a concurrency permit. Transcode failures
 return a clear `502` (source, rung, and bounded ffmpeg stderr) and are
-**not** cached — the next request retries. `StreamCache::prewarm` is the
-cache hook point for Decision 4's head pre-warm (start/join a transcode
-job without serving); wiring it to the queue's upcoming #1/#2 lands with
-the PWA queue work.
+**not** cached — the next request retries. Queue refills also pre-warm
+the upcoming #1/#2 at the default rung (`StreamCache::prewarm` via
+`queue::prewarm_head`), so the next tracks are usually already warm.
 
 ## Authentication (WebAuthn passkeys)
 
@@ -270,9 +269,19 @@ default_level = 192
 
 [transcode]
 concurrency = 2
-cache_dir = "cache/transcode"      # disposable transcode cache
-cache_max_mb = 10240
+cache_dir = "cache/transcode"      # warm-set reservoir: persistent disk, never tmp
+cache_max_mb = 10240               # warm budget in MiB (eviction caps here)
 timeout_secs = 600
+
+[cache]
+warm_enabled = true                # master switch for warm-set maintenance
+fill_concurrency = 1               # fill workers; playback outranks the reservoir
+fill_rate_limit = 262144           # source bytes/s summed across workers; 0 = unpaced
+backlog_enabled = true             # trickle the not-yet-warm catalog on startup
+watermark_pct = 90                 # eviction triggers above this % of the budget
+grace_days = 14                    # newborn tracks keep a score floor this long
+newness_weight = 1.0               # eviction score: library-addition recency
+heat_weight = 1.0                  # eviction score: decayed listening heat
 
 [backup]
 dir = "backups"                    # validated: outside every library root
@@ -415,8 +424,61 @@ expect `206` with an exact `Content-Range`.
   ffprobe: ok (ffprobe version 9.1 …)
   library_roots: ok (1/1 configured root(s) readable)
   transcode_cache: ok (cache/transcode writable)
+  root /srv/music: ok (last ok 2026-12-31 21:05 UTC, last scan 2026-12-31 21:05 UTC)
+  warm set: 1281/1281 tracks at 192 kbps — 8.8 GiB of 20.0 GiB budget (1281 artifacts)
+  fill: 1 worker(s), rate cap 256 KiB/s — 3 warmed in last 24 h, 0 tracks pending (backlog trickle on)
+  degraded mode: no
   status: ready
   ```
+
+The warm-set lines are derived from persisted registry state plus a
+live reachability probe (the CLI is a separate process), so they work
+even when the server is down; live fill/eviction progress is visible
+in the journal (`fill: track warmed`, `ranked eviction: …`).
+
+### Warm cache and degraded mode
+
+The transcode cache doubles as the **warm-set reservoir**: full-file
+transcodes of the library at the default quality rung, kept on a
+persistent host disk (`[transcode] cache_dir`, budget `cache_max_mb`)
+so playback can be served from local disk — and survives the library
+mount going away.
+
+**What gets warm.** Every unmerged track with at least one available
+source, at `[quality] default_level`. Fill is deliberately slow and
+event-driven — scan discoveries, the queue-head pre-warm, and an
+optional startup backlog trickle (`backlog_enabled`) — paced by
+`fill_rate_limit` so the household uplink is never swamped. Whole
+catalogs typically fit a sane budget with room to grow (≈9 GiB at
+192 kbps vs a 20 GiB budget); if growth ever exceeds it, eviction
+takes over automatically.
+
+**Eviction.** Above `watermark_pct`% of the budget, the least
+valuable artifacts are evicted back down to the watermark. Value is
+library-addition recency plus decayed listening heat
+(`newness_weight`/`heat_weight`), with a `grace_days` floor so fresh
+additions are not evicted before they can be played. Hard pins are
+never evicted: queue membership, in-flight streams and transcode jobs,
+live refcounts. Eviction **freezes while a library root is degraded**
+— the cached set is the life raft during an outage.
+
+**Degraded mode.** Each root carries a health state (scan-driven;
+`locast status` prints it per root). When a root degrades:
+
+- tracks with a valid cached artifact keep playing from cache;
+- the queue plans only from the playable-now set (healthy-root tracks
+  plus tracks with a current cached artifact); `GET /api/me/queue`
+  carries `"degraded": true`, and an empty cached set is an explicit
+  state, not an error;
+- a request for a track without a current artifact gets a **retryable
+  503** (404 stays reserved for unknown tracks; the catalog is
+  untouched, and rungs are never silently substituted);
+- fill and eviction for that root's tracks freeze — no wasted uplink,
+  no destructive churn.
+
+Recovery needs no human action: the next scan re-queues discoveries
+and changes, artifacts whose fingerprint no longer matches the
+catalog are reclaimed, and fill and eviction resume.
 
 ### Metadata enrichment (ListenBrainz-derived)
 

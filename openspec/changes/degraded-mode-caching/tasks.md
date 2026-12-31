@@ -29,7 +29,7 @@
 
 - [x] 6.1 `[cache]` config section with startup validation (warm_enabled, fill_concurrency, fill_rate_limit, backlog_enabled, watermark_pct, grace_days, score weights); real-instance config updated to a persistent host-local `cache_dir` and `cache_max_mb = 20480`. Verify: config tests (defaults apply, invalid values rejected); the real instance boots with the new section.
 - [x] 6.2 Status surface: warm coverage (tracks warm / total, GiB used / budget), degraded indicator, fill/evict activity counters (per-root health lines come from `library-availability-resilience`). Verify: scripted `locast status` output check against the real instance.
-- [ ] 6.3 README: document cache behavior, degraded mode, and the new config knobs. Verify: documentation review pass.
+- [x] 6.3 README: document cache behavior, degraded mode, and the new config knobs. Verify: documentation review pass.
 
 ## 7. Real-instance verification
 

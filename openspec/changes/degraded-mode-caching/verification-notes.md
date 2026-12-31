@@ -579,3 +579,33 @@ the live instance predates fill — the 7.1 drill builds it.
 Quality gate at 6.2: `cargo test` **222 passed / 0 failed / 1 ignored**
 (219 + 3 new); `cargo build` warnings **7** = baseline. No client
 changes ⇒ `npm test` not re-run.
+
+## Task 6.3 — README (completed 2026-12-31)
+
+- **Config example:** `[cache]` section added with every knob at its
+  design default and an operator comment; `[transcode] cache_dir`
+  comment corrected ("disposable transcode cache" → warm-set
+  reservoir on persistent disk) and `cache_max_mb` annotated as the
+  warm budget/eviction cap.
+- **New "Warm cache and degraded mode" section** (Deployment &
+  operations, after Health and status): what gets warm (whole catalog
+  at the default rung; event-driven paced fill), eviction (ranked
+  value + grace floor + hard pins + degraded freeze), degraded mode
+  (cache-first playback, playable-now queue planning with
+  `"degraded": true`, retryable 503 for uncached — 404 reserved for
+  unknown tracks, no silent rung substitution, frozen maintenance),
+  and zero-touch recovery.
+- **Stale prose fixed:** the Quality-ladder section still described
+  `StreamCache::prewarm` as an un-wired hook "landing with the PWA
+  queue work" — the wiring shipped in 3.2; rewritten. The `locast
+  status` example now shows the per-root + warm-set lines (shape
+  matches the real 6.2 drill output) plus a note that they are
+  persisted-state-derived and that live progress lives in the
+  journal.
+
+Verification — documentation review pass: every claim checked against
+the implementation or its tests (hard pins 4.2, freeze 5.2, 503/404
+semantics `outage_miss_is_retryable_not_absent` +
+`outage_strict_rung_no_substitution`, queue payload 5.1, reclaim 5.2,
+example values = `CacheConfig` defaults). No code changes ⇒ suite not
+re-run.
