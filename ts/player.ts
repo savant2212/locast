@@ -1033,6 +1033,12 @@ async function exitOfflineMode(): Promise<void> {
   }
   resyncPending = true;
   setStatus("Server recovered — resuming the server queue after this track.");
+  // Refresh the queue panel now (htmx is allowed again): the server
+  // queue is live even though playback continues on the detour track
+  // until its boundary. Without this the panel would keep the
+  // pre-outage snapshot (htmx-blocked during the outage) for the whole
+  // deferral window.
+  bodyEvent("refreshQueue");
 }
 
 /// Recovery probe (resilient-offline-fallback): offline entry can now

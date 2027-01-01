@@ -120,3 +120,18 @@ Findings:
 
 Round 2 (toggle off → classic halt with honest statuses) + re-verification
 of the deferred re-sync (task 4.2).
+
+### Drill round 1b (deferred re-sync, image `0dd24750`) — 2027-01-01
+
+- 17:55:55 `docker stop locast` (nginx 502) — outage ~49 s.
+- 17:56:44 `docker start locast` (healthz 2 ms).
+- User observation: the **Up next panel kept the pre-outage snapshot**
+  through the recovery window — deferred re-sync skips `refresh()`, so
+  no `refreshQueue` event fired (during the outage the event fired but
+  htmx was blocked by the `isOffline()` guard, by design). After the
+  boundary skip, `refresh()` fired `refreshQueue` → panel updated.
+- Fix: `exitOfflineMode` dispatches `refreshQueue` at recovery (htmx
+  unblocked; panel refreshes, playback untouched). Test case 9 asserts
+  the event with earlier events cleared.
+- Pending user confirmation: the current track survived recovery without
+  a rip (the core deferred re-sync behavior).

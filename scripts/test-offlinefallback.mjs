@@ -490,8 +490,13 @@ await seedUser("u9", ["c1"]);
   // Recovery: flush happens, but the current track is NOT ripped.
   mode.queueStatus = 200;
   mode.feedbackStatus = 200;
+  bodyEvents.length = 0; // isolate the recovery's own events
   await mod.recheckServerRecovery();
   await waitFor(() => bodyEvents.includes("locast:online"), "recovery detected");
+  assert.ok(
+    bodyEvents.includes("refreshQueue"),
+    "the queue panel refreshes at recovery (no stale pre-outage list)",
+  );
   assert.ok(
     el("audio").src.startsWith("blob:"),
     "the current cached track keeps playing after recovery",
