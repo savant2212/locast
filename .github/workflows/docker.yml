@@ -27,13 +27,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          # Fetch the triggering ref, not the raw sha: sha fetches failed on
-          # this repo's first runs ("couldn't find remote ref <sha>", run
-          # 53061687121 both attempts). Branch/tag refs fetch reliably and
-          # their tip is the event's commit.
-          ref: ${{ github.ref }}
+        # v7, not v4: this repo uses SHA-256 object IDs; checkout < v6.0.3
+        # inits the runner repo SHA-1 and the fetch fails ("mismatched
+        # algorithms" / "couldn't find remote ref <sha>" — runs 53061687121,
+        # 53062918155). v6.0.3+ detects the repo format via the API.
+        uses: actions/checkout@v7
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
