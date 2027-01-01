@@ -10,6 +10,10 @@ import 'src/auth/passkey_provider.dart';
 import 'src/config/endpoint.dart';
 import 'src/net/locast_client.dart';
 import 'src/net/session_store.dart';
+import 'src/playback/engine.dart';
+import 'src/playback/feedback.dart';
+import 'src/playback/history.dart';
+import 'src/playback/live.dart';
 import 'src/ui/auth_screen.dart';
 
 void main() {
@@ -258,8 +262,17 @@ class _EndpointSetupScreenState extends State<EndpointSetupScreen> {
   }
 }
 
-/// Placeholder home until auth lands (task 2.x): shows the configured
-/// endpoint and its reachability, with retry and change-server.
+/// `m:ss` for the transport position readout.
+String fmtMs(int ms) {
+  if (ms < 0) return '0:00';
+  final total = ms ~/ 1000;
+  return '${total ~/ 60}:${(total % 60).toString().padLeft(2, '0')}';
+}
+
+/// Player home (android-app task 3.1): the now-playing card and transport
+/// controls over the queue engine, plus the endpoint/logout actions. The
+/// engine owns queue head-following, completion, skip/feedback and the
+/// quality ladder; this screen only renders and forwards taps.
 class HomeScreen extends StatefulWidget {
   final Endpoint endpoint;
   final SessionUser user;
@@ -279,62 +292,190 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  String _status = 'probing…';
+  PlayerEngine? _engine;
+  JustAudioBackend? _backend;
+  StreamProber? _prober;
+  LocastClient? _client;
 
   @override
   void initState() {
     super.initState();
-    _probe();
+    _init();
   }
 
-  Future<void> _probe() async {
-    setState(() => _status = 'probing…');
+  Future<void> _init() async {
     final prefs = await SharedPreferences.getInstance();
-    final client =
-        LocastClient(widget.endpoint, SessionStore(SharedPreferencesStore(prefs)));
+    if (!mounted) return;
+    final kv = SharedPreferencesStore(prefs);
+    final store = SessionStore(kv);
+    final client = LocastClient(widget.endpoint, store);
+    final backend = JustAudioBackend(sessionCookieHeader: () {
+      final session = store.sessionFor(widget.endpoint);
+      return session == null
+          ? null
+          : '${SessionStore.cookieName}=$session';
+    });
+    final prober = StreamProber(widget.endpoint, store, kv);
+    final engine = PlayerEngine(
+      api: LocastQueueApi(client),
+      audio: backend,
+      pending: PendingFeedbackStore(kv),
+      history: PlayHistory.load(kv),
+      prober: prober,
+    );
+    setState(() {
+      _engine = engine;
+      _backend = backend;
+      _prober = prober;
+      _client = client;
+    });
+    await _guard(() => engine.refresh());
+  }
+
+  @override
+  void dispose() {
+    _engine?.dispose();
+    _backend?.dispose();
+    _prober?.dispose();
+    _client?.dispose();
+    super.dispose();
+  }
+
+  /// Transport/queue calls converge failures honestly in the engine; an
+  /// auth-kind failure means the session is gone — hand back to auth.
+  Future<void> _guard(Future<void> Function() action) async {
     try {
-      final status = await client.probe();
-      debugPrint('locast probe ${widget.endpoint.baseUrl} -> HTTP $status');
-      if (!mounted) return;
-      setState(() => _status =
-          status == 200 ? 'reachable' : 'server returned HTTP $status');
+      await action();
     } on LocastException catch (err) {
-      debugPrint('locast probe ${widget.endpoint.baseUrl} error: ${err.message}');
-      if (!mounted) return;
-      setState(() => _status = err.message);
-    } finally {
-      client.dispose();
+      debugPrint('playback: ${err.message}');
+      if (err.kind == LocastErrorKind.auth && mounted) {
+        widget.onSignedOut();
+      }
+    } catch (err) {
+      debugPrint('playback: $err');
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final engine = _engine;
+    if (engine == null) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
     return Scaffold(
-      appBar: AppBar(title: const Text('locast')),
-      body: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const SizedBox(height: 24),
-            Text(widget.endpoint.baseUrl,
-                style: Theme.of(context).textTheme.headlineSmall),
-            const SizedBox(height: 8),
-            Text('Signed in as ${widget.user.login}'),
-            const SizedBox(height: 8),
-            Text(_status),
-            const SizedBox(height: 24),
-            OutlinedButton(onPressed: _probe, child: const Text('Retry')),
-            const SizedBox(height: 8),
-            TextButton(
-                onPressed: widget.onChangeServer,
-                child: const Text('Change server')),
-            const SizedBox(height: 8),
-            TextButton(
-                onPressed: widget.onSignedOut,
-                child: const Text('Log out')),
-          ],
-        ),
+      appBar: AppBar(
+        title: const Text('locast'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.settings),
+            onPressed: widget.onChangeServer,
+            tooltip: 'Change server',
+          ),
+        ],
+      ),
+      body: ListenableBuilder(
+        listenable: engine,
+        builder: (context, _) {
+          final current = engine.current;
+          final duration = engine.durationMs;
+          final hasDuration = duration != null && duration > 0;
+          final position = engine.positionMs.clamp(0, duration ?? 0);
+          return Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text('${widget.endpoint.baseUrl} · ${widget.user.login}'),
+                const SizedBox(height: 16),
+                Text(
+                  current == null
+                      ? 'Nothing playing'
+                      : engine.meta?.title ?? current.trackId,
+                  style: Theme.of(context).textTheme.headlineSmall,
+                ),
+                if (engine.meta != null &&
+                    (engine.meta!.artist != null ||
+                        engine.meta!.album != null))
+                  Text([
+                    engine.meta!.artist,
+                    engine.meta!.album,
+                  ].whereType<String>().join(' · ')),
+                if (current != null && current.pickReason.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Wrap(
+                      spacing: 8,
+                      children: [
+                        for (final reason in current.pickReason)
+                          Chip(label: Text(reason)),
+                      ],
+                    ),
+                  ),
+                const SizedBox(height: 16),
+                if (hasDuration) ...[
+                  LinearProgressIndicator(
+                    value: position / duration,
+                    minHeight: 4,
+                  ),
+                  const SizedBox(height: 4),
+                  Text('${fmtMs(position)} / ${fmtMs(duration)}'),
+                ],
+                const SizedBox(height: 16),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    IconButton(
+                      icon: const Icon(Icons.skip_previous),
+                      tooltip: 'Previous',
+                      onPressed:
+                          current == null ? null : () => _guard(engine.onPrevious),
+                    ),
+                    FilledButton(
+                      onPressed: current == null ? null : () => _guard(engine.playPause),
+                      child: Icon(
+                        engine.playing ? Icons.pause : Icons.play_arrow,
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.skip_next),
+                      tooltip: 'Skip',
+                      onPressed: current == null ? null : () => _guard(engine.onSkip),
+                    ),
+                    IconButton(
+                      icon: Icon(engine.liked
+                          ? Icons.favorite
+                          : Icons.favorite_border),
+                      tooltip: 'Like',
+                      onPressed:
+                          current == null ? null : () => _guard(engine.toggleLike),
+                    ),
+                    IconButton(
+                      icon: Icon(engine.disliked
+                          ? Icons.thumb_down
+                          : Icons.thumb_down_outlined),
+                      tooltip: 'Dislike',
+                      onPressed: current == null
+                          ? null
+                          : () => _guard(engine.toggleDislike),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                if (engine.status.isNotEmpty) Text(engine.status),
+                const SizedBox(height: 8),
+                Text('Queue depth: ${engine.queueDepth}'),
+                const Spacer(),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    onPressed: widget.onSignedOut,
+                    child: const Text('Log out'),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
       ),
     );
   }

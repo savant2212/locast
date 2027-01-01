@@ -14,7 +14,7 @@
 
 ## 3. Playback + MediaSession + Android Auto
 
-- [ ] 3.1 Queue/playback engine (`just_audio`): fetch `/api/me/queue`, play the current track, auto-advance at end, skip via `/api/me/queue/advance`; like/dislike/skip feedback with listened position, mirrored to a pending queue when unreachable; stream quality selected from measured throughput per the audio-delivery ladder. Gate: dart unit tests for advance/feedback/pending logic; device drill — playback + controls against the VPS.
+- [x] 3.1 Queue/playback engine (`just_audio`): fetch `/api/me/queue`, play the current track, auto-advance at end, skip via `/api/me/queue/advance`; like/dislike/skip feedback with listened position, mirrored to a pending queue when unreachable; stream quality selected from measured throughput per the audio-delivery ladder. Gate: dart unit tests for advance/feedback/pending logic; device drill — playback + controls against the VPS. *(Drill 2027-01-02 on A142 against the VPS: playback + pause/resume + skip + like/dislike witnessed; skip follows the drilled PWA reference (feedback event, not advance) — interpretation recorded in verification notes.)*
 - [ ] 3.2 `audio_service` foreground media service (mediaPlayback type): notification + lock-screen controls, audio-focus duck/pause/resume, MediaSession metadata (title/artist/album/artwork) and transport (play/pause/next; previous restarts the current track per design D4). Gate: device drill — background playback survives screen-off; lock-screen controls act; navigation voice ducks/resumes; Android Auto head unit shows metadata + working transport (recorded limitation if no head unit is available).
 
 ## 4. Native cache

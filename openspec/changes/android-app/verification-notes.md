@@ -291,3 +291,51 @@ Device-2 quirks (recorded, not blocking): a one-off Flutter engine
 stall right after the endpoint-save transition (black framebuffer,
 silent isolate, no crash; resolved by app restart); screencap returns
 black over FLAG_SECURE provider windows.
+
+## 3.1 — Queue/playback engine (2027-01-02)
+
+Implementation:
+
+- `app/lib/src/playback/`: `quality.dart` (ladder + EWMA ported from
+  ts/quality.ts), `feedback.dart` (pinned Decision-14 payload +
+  pending mirror + UUID v4 ids), `history.dart` (previoustrack stack,
+  cap 20), `engine.dart` (head-following, completion/advance with
+  409-stale refetch, skip as feedback event with listen context,
+  like/dislike toggles, detour rule D4, honest statuses), `live.dart`
+  (LocastQueueApi, JustAudioBackend with session-cookie headers,
+  StreamProber Range-head measurement).
+- Contract interpretation: the task text says "skip via
+  `/api/me/queue/advance`"; the drilled PWA reference is explicit that
+  **skip is a feedback event** (server hook evicts + promotes +
+  refills) while advance is natural completion. ts/player.ts governs.
+- Drill-found bug fixed: `Endpoint.url(path)` percent-encodes a
+  literal `?`, so stream URLs must attach quality via
+  `queryParameters` (`streamUri`); the probe had the same shape.
+
+Gates:
+
+- `flutter analyze`: no issues; `flutter test`: **45/45** including
+  the playback group (ladder rungs + scarcity floor, EWMA invalid-sample
+  ignore, pending mirror add/list/remove + corrupt-storage degradation,
+  history dedupe/cap/previous rules, engine: head-following, advance
+  payload + stale refetch, skip listen-context + ack, failed-skip mirror
+  persistence, like/dislike event types, failed-like leaves the flag,
+  previoustrack restart/detour/restore, empty-queue stop).
+- Device drill (A142, Android 17, against the VPS): playback of
+  "Re-Align" (Godsmack) with catalog metadata + advancing position
+  (audio HAL `startSource`/`createPlaybackHandler` confirmed); pause
+  froze the position (0:17 across 4s), resume advanced (0:08 → 0:15);
+  skip promoted the head to "Ни там, ни тут" (Агата Кристи · Опиум)
+  with its discovery/new-addition reason chips; like → "Liked.";
+  dislike → "Disliked — it will be excluded." (status lines appear only
+  on the success path, so the server accepted both events).
+- Server contract re-confirmed: `GET /api/stream/{id}?quality=…` answers
+  206 with the session cookie and 401 without (session-scoped surface;
+  the native player attaches the cookie via just_audio request headers,
+  `useProxyForRequestHeaders: false`).
+
+Device-2 quirks (recorded, not blocking): intermittent black-frame
+screencaps / engine stalls on this OEM (several times tonight; resolved
+by restart or by waiting); uiautomator semantics only expose the tree
+while the UI renders. Control-row tap coordinates shift when the
+reason-chip row appears — taps must be re-aimed after layout changes.
