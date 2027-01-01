@@ -36,9 +36,47 @@ exception to strict rung semantics.
 - `outage_miss_is_retryable_not_absent` — no artifact at any rung → 503
   (fallback finds nothing).
 
-### Pending (tasks 2.x)
+### Task 2.1 — push + redeploy (2027-01-01)
 
-Live drill re-verification on the VPS: cut → Degraded flip → degraded
-picks (cached at 192) played by the adaptive 256 client from cache during
-the outage, substitution visible in the server log; recovery leg; then
-the docker-deployment 5.2 cache-serve clause closes on this evidence.
+Pushed `9d315a1` (`7394282..9d315a1`, explicit user authorization); CI
+run 53162278814 success; image `sha256:51a68837`. Redeployed with the
+recorded container spec: healthy, healthz 4 ms, 0 restarts. Clean
+startup scan: **16:01:33 `Unknown→Ok`** (scan_all_roots, `scan complete
+added=0`), tunnel up (18 ms RTT).
+
+### Task 2.2 — outage drill re-run, cache-serve clause (2027-01-01, ~16:02–16:05 UTC)
+
+- Cut → **flip 16:02:10 `Ok→Degraded`** (prewarm signal, seconds).
+- In-flight drain: 4 retryable 503s, all inside 16:02:10–21 (the cut
+  instant); **zero afterwards** — vs the 44-503 storm pre-fix.
+- Replans flowing: 12+ post-flip selections 16:03:00→16:04:19 (the 6.9
+  variety relaxation keeps picks coming — no dead-end).
+- Queue during outage: 1 playing + 11 upcoming — full, all degraded
+  replans.
+- **Cache-serve clause, live**: 12 substitutions logged
+  `stream served lower rung during outage`, every one
+  `requested_rung=256 → served_rung=192` — the adaptive client played
+  warm-set tracks from cache with the library dead.
+- Containment: healthz 1.4 ms, 0 restarts, workers idle.
+- User-confirmed: "skip works correctly" — skip → degraded replan →
+  cached pick → fallback serves → playback continues.
+
+### Task 2.3 — recovery leg (2027-01-01, ~16:04–16:13 UTC)
+
+- Tunnel restored ~16:04; the **16:04:10 poll tick forced a rescan**
+  (degraded → scan regardless of snapshot — the 6.8 fix).
+- **16:06:59.870 `Degraded→Ok`** — recovery without content change; the
+  deadlock that blocked the earlier recovery attempt is gone. (Poll-path
+  scans log the health transition but not `scan complete` — that line
+  belongs to `scan_all_roots`, the startup/CLI path; a watcher waiting
+  on `scan complete` misses poll-path recoveries. Tooling note.)
+- Post-recovery: root ok (`last ok 16:06:59` in the DB), queue refilled
+  to depth (1 playing + 12 upcoming), warm set 93 artifacts (fill
+  resumed), **zero 503s since 16:07**.
+- Normal operation: user-confirmed playback — 256 request → source
+  reachable → on-demand transcode, no fallback.
+- Surface note (recorded split, extended): `locast status` runs in its
+  own process — its `root …: ok / degraded mode: no` line reflects DB
+  timestamps and the CLI process's own state, NOT the server's
+  in-memory health (it showed `ok`/`no` while the server was Degraded).
+  The server's truth lives in the transition logs.

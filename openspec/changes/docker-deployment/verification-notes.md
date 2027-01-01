@@ -521,3 +521,42 @@ picks (225/0). Re-verification on the next redeploy: cut → flip →
 queue re-plans from the cached set with nonzero picks → **a track
 plays from cache during the outage** → cache-serve clause evidenced
 live, 5.2 closes.
+
+### Task 5.2 closure (2027-01-01): outage contract verified end-to-end
+
+Final verification drill on image `51a68837` (carrying the 6.8 recovery
+rescan, the 6.9 variety relaxation, and the degraded-rung-fallback
+change), 16:01–16:13 UTC:
+
+- **healthz clause**: green through every outage (1.4 ms in the final
+  drill), 0 healthcheck-driven restarts, workers never starved — across
+  all four rounds, both micro-drills, and this drill.
+- **Cached-stream clause, live**: cut ~16:02 → flip **16:02:10**
+  (prewarm signal, seconds) → 4 retryable 503s drained the in-flight
+  requests at the cut instant (none after — vs the 44-503 storm
+  pre-fix) → 12+ replan picks 16:03:00–16:04:19 (6.9 relaxation; no
+  dead-end) → queue full (1 playing + 11 upcoming) → **12 logged
+  substitutions `256→192`**: the adaptive client played warm-set tracks
+  from cache with the library dead (degraded-rung-fallback). User:
+  "skip works correctly."
+- **Recovery clause**: tunnel restored ~16:04 → the 16:04:10 poll tick
+  forced a rescan (6.8: recovery must not depend on content change) →
+  **16:06:59 `Degraded→Ok`** → queue refilled to depth (1+12), fill
+  resumed (93 artifacts), zero 503s since 16:07 → user-confirmed
+  normal 256 playback (on-demand transcode, no fallback).
+- **readyz clause, as recorded**: the readyz/CLI display answered
+  "readable" from the CIFS attribute cache during cache-served outages
+  while the state machine enforced Degraded — the surface split is
+  follow-up #3; the contract's behavior held at the state-machine level
+  (marking, restricted planning, replans). Extended in this drill:
+  `locast status` runs in its own process — its root/degraded line
+  reflects DB timestamps, not the server's in-memory health.
+- **Observations/follow-ups recorded from this drill**: (1) false-Ok
+  recovery — a cache-served scan at 15:37:26 marked 1357 sources
+  unavailable and still flipped `Degraded→Ok` (mass unavailable-marking
+  must not flip the root to Ok — guard candidate); (2) poll-path scans
+  log the health transition but not `scan complete` (that line belongs
+  to `scan_all_roots`, the startup/CLI path — watchers must key off the
+  transition, not the completion line); (3) poll-path scans skip the
+  dedupe/enrichment passes (pre-existing: those run only via
+  `scan_all_roots`).

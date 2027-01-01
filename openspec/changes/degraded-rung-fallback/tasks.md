@@ -7,9 +7,9 @@
 
 ## 2. Deployment and drill re-verification
 
-- [ ] 2.1 Push (only on explicit user authorization) → CI image → redeploy on the VPS with the recorded container spec; verify healthz/readyz and a clean startup scan (tunnel up).
-- [ ] 2.2 Outage drill re-run (cache-serve clause): cut the tunnel → Degraded flip fires → skip to degraded picks (cached at the default rung) → the adaptive client (256 requests) plays them from cache at 192 during the outage — no 503, substitution visible in logs. Record evidence in this change's verification notes and in docker-deployment's verification notes (task 5.2 cache-serve clause).
-- [ ] 2.3 Recovery leg: restore the tunnel → root returns to Ok without content change (6.8 forced rescan) → queue refills → normal 256 playback resumes (on-demand transcode, fallback not triggered). Record evidence.
+- [x] 2.1 Push (only on explicit user authorization) → CI image → redeploy on the VPS with the recorded container spec; verify healthz/readyz and a clean startup scan (tunnel up). (Pushed `9d315a1`; CI run 53162278814 success; image `51a68837` redeployed; healthz 4 ms, 0 restarts; clean startup scan 16:01:33 `Unknown→Ok`. Evidence: verification-notes.)
+- [x] 2.2 Outage drill re-run (cache-serve clause): cut the tunnel → Degraded flip fires → skip to degraded picks (cached at the default rung) → the adaptive client (256 requests) plays them from cache at 192 during the outage — no 503, substitution visible in logs. Record evidence in this change's verification notes and in docker-deployment's verification notes (task 5.2 cache-serve clause). (Flip 16:02:10; 12 substitutions `256→192` logged during the outage; 12+ replan picks, queue full (1 playing + 11 upcoming); 4 cut-instant retryable 503s then zero; user-confirmed "skip works correctly". Evidence: verification-notes + docker-deployment verification-notes 5.2 closure.)
+- [x] 2.3 Recovery leg: restore the tunnel → root returns to Ok without content change (6.8 forced rescan) → queue refills → normal 256 playback resumes (on-demand transcode, fallback not triggered). Record evidence. (Restore ~16:04 → forced rescan at the 16:04:10 tick → **16:06:59 `Degraded→Ok`** without content change; queue refilled to depth (1+12); warm set 93 artifacts, fill resumed; zero 503s since 16:07; user-confirmed normal playback. Evidence: verification-notes.)
 
 ## 3. Closeout
 
