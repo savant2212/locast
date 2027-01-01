@@ -66,4 +66,16 @@ class SessionStore {
 
   Future<void> clearSession(Endpoint endpoint) =>
       _store.remove(_key(endpoint));
+
+  // Remembered login (ts/auth.ts Decision 8): a convenience hint for
+  // zero-typing assertions, not a credential — kept on logout.
+  String _loginKey(Endpoint endpoint) => 'login:${endpoint.baseUrl}';
+
+  String? rememberedLogin(Endpoint endpoint) => _store.get(_loginKey(endpoint));
+
+  Future<void> rememberLogin(Endpoint endpoint, String login) =>
+      _store.set(_loginKey(endpoint), login);
+
+  Future<void> clearRememberedLogin(Endpoint endpoint) =>
+      _store.remove(_loginKey(endpoint));
 }

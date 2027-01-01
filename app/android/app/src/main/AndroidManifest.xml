@@ -3,6 +3,9 @@
          user configures the endpoint themselves, and https endpoints keep
          full platform TLS validation (android-app design D7). -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Enrollment QR scan (enrollment-qr): camera is requested at
+         runtime; denial keeps manual entry available. -->
+    <uses-permission android:name="android.permission.CAMERA"/>
     <application
         android:label="locast"
         android:name="${applicationName}"

@@ -142,3 +142,16 @@ Gates:
 - GMS isolation audit: zero `com.google.android.gms` / `GoogleApi`
   references in `lib/` + `test/`; the only Kotlin importer is
   `PasskeyChannel.kt` (the adapter), per design D3.
+## 2.2 — Enrollment flow (implementation complete, drill pending — 2027-01-01)
+
+- Implemented: `auth_service.dart` (options → shapeCreateOptions with
+  injected rpId → creation ceremony → verify → session + remembered
+  login), `auth_screen.dart` (token field + explicit ceremony tap),
+  SessionStore remembered-login, AppRoot session gate. Drill
+  telemetry via debugPrint (`enroll: …` steps) for logcat evidence.
+- Gates so far: `flutter analyze` clean; auth suite green (17/17 at
+  implementation, now 22/22 with the enrollment-qr parse suite);
+  debug APK built + installed on the test device.
+- Device drill deliberately deferred to the enrollment-qr scan path
+  (that change's task 3.1): scan the CLI-printed terminal QR → fill →
+  ceremony. 2.2 stays unchecked until the drill evidence is recorded.

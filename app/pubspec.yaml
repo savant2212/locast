@@ -38,6 +38,8 @@ dependencies:
   # Per-device persisted state: server endpoint + session cookie
   # (android-app design D4/D7). First-party plugin, no GMS dependency.
   shared_preferences: ^2.3.0
+  mobile_scanner: ^7.5.1
+  permission_handler: ^13.1.1
 
 dev_dependencies:
   flutter_test:

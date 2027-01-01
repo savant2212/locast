@@ -5,10 +5,12 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'src/auth/auth_service.dart';
 import 'src/auth/passkey_provider.dart';
 import 'src/config/endpoint.dart';
 import 'src/net/locast_client.dart';
 import 'src/net/session_store.dart';
+import 'src/ui/auth_screen.dart';
 
 void main() {
   runApp(const LocastApp());
@@ -40,6 +42,8 @@ class AppRoot extends StatefulWidget {
 class _AppRootState extends State<AppRoot> {
   Endpoint? _endpoint;
   bool _loaded = false;
+  SessionUser? _user;
+  bool _sessionChecked = false;
 
   @override
   void initState() {
@@ -68,6 +72,32 @@ class _AppRootState extends State<AppRoot> {
       _endpoint = endpoint;
       _loaded = true;
     });
+    if (endpoint == null) {
+      setState(() => _sessionChecked = true);
+    } else {
+      _sessionCheck(endpoint);
+    }
+  }
+
+  /// The persisted session cookie decides between the auth screen and
+  /// the signed-in home (sessions terminate with the server).
+  Future<void> _sessionCheck(Endpoint endpoint) async {
+    final prefs = await SharedPreferences.getInstance();
+    final client =
+        LocastClient(endpoint, SessionStore(SharedPreferencesStore(prefs)));
+    SessionUser? user;
+    try {
+      user = await client.checkSession();
+    } on LocastException {
+      user = null; // offline or failing server: the auth screen explains.
+    } finally {
+      client.dispose();
+    }
+    if (!mounted) return;
+    setState(() {
+      _user = user;
+      _sessionChecked = true;
+    });
   }
 
   @override
@@ -81,8 +111,34 @@ class _AppRootState extends State<AppRoot> {
         onSaved: (saved) => setState(() => _endpoint = saved),
       );
     }
+    if (!_sessionChecked) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    final user = _user;
+    if (user == null) {
+      final prefs = SharedPreferences.getInstance();
+      return FutureBuilder<SharedPreferences>(
+        future: prefs,
+        builder: (context, snapshot) {
+          if (!snapshot.hasData) {
+            return const Scaffold(
+                body: Center(child: CircularProgressIndicator()));
+          }
+          final store = SessionStore(SharedPreferencesStore(snapshot.data!));
+          return AuthScreen(
+            auth: AuthService(
+              client: LocastClient(endpoint, store),
+              provider: MethodChannelPasskeyProvider(),
+              sessions: store,
+            ),
+            onSignedIn: (signedIn) => setState(() => _user = signedIn),
+          );
+        },
+      );
+    }
     return HomeScreen(
       endpoint: endpoint,
+      user: user,
       onChangeServer: () {
         Navigator.of(context).push(MaterialPageRoute<void>(
           builder: (_) => EndpointSetupScreen(
@@ -187,9 +243,15 @@ class _EndpointSetupScreenState extends State<EndpointSetupScreen> {
 /// endpoint and its reachability, with retry and change-server.
 class HomeScreen extends StatefulWidget {
   final Endpoint endpoint;
+  final SessionUser user;
   final VoidCallback onChangeServer;
 
-  const HomeScreen({super.key, required this.endpoint, required this.onChangeServer});
+  const HomeScreen({
+    super.key,
+    required this.endpoint,
+    required this.user,
+    required this.onChangeServer,
+  });
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -236,6 +298,8 @@ class _HomeScreenState extends State<HomeScreen> {
             const SizedBox(height: 24),
             Text(widget.endpoint.baseUrl,
                 style: Theme.of(context).textTheme.headlineSmall),
+            const SizedBox(height: 8),
+            Text('Signed in as ${widget.user.login}'),
             const SizedBox(height: 8),
             Text(_status),
             const SizedBox(height: 24),
