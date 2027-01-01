@@ -409,14 +409,28 @@ pub async fn resolve_source(
     // pre-warm hook), so one player poll during an outage could take the
     // whole server down (task-5.2 drill, round 2). The bound also keeps the
     // blocking pool from accumulating one parked stat per poll (round 3).
-    let reachable = matches!(
-        tokio::time::timeout(
-            crate::stream::REACHABILITY_STAT_TIMEOUT,
-            tokio::fs::metadata(&source.abs_path),
-        )
-        .await,
-        Ok(Ok(meta)) if meta.is_file()
-    );
+    let reachable = match tokio::time::timeout(
+        crate::stream::REACHABILITY_STAT_TIMEOUT,
+        tokio::fs::metadata(&source.abs_path),
+    )
+    .await
+    {
+        Ok(Ok(meta)) => meta.is_file(),
+        // Genuinely gone (ENOENT): no marking.
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => false,
+        // Timeout/other IO error = mount pathology (task-5.2 drill round
+        // 4): feed the degraded signal — prewarm runs on every queue GET,
+        // so the first poll after an outage marks the root without
+        // waiting for a playback attempt or a walk enumeration error (the
+        // attribute cache can keep directory ops succeeding for minutes).
+        _ => {
+            crate::indexer::mark_root_degraded_now(
+                std::path::Path::new(&source.info.root_path),
+                "prewarm source unreachable",
+            );
+            false
+        }
+    };
     if !reachable {
         return None;
     }

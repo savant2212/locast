@@ -1365,14 +1365,28 @@ async fn serve(
     // *this request* for the mount's soft timeout — minutes — before the 503
     // (round 3: the player appeared stuck on an unwarmed track). Fail fast,
     // retryably; never hang.
-    let reachable = matches!(
-        tokio::time::timeout(
-            REACHABILITY_STAT_TIMEOUT,
-            tokio::fs::metadata(&source.abs_path),
-        )
-        .await,
-        Ok(Ok(meta)) if meta.is_file()
-    );
+    let reachable = match tokio::time::timeout(
+        REACHABILITY_STAT_TIMEOUT,
+        tokio::fs::metadata(&source.abs_path),
+    )
+    .await
+    {
+        Ok(Ok(meta)) => meta.is_file(),
+        // Genuinely gone (ENOENT): the file was deleted/renamed — plain
+        // 503, no marking.
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => false,
+        // Timeout or other IO error: the mount itself is failing —
+        // stronger evidence than this one track (task-5.2 drill round 4).
+        // Flip the root degraded so planning switches to the cached set
+        // on the next refill.
+        _ => {
+            crate::indexer::mark_root_degraded_now(
+                std::path::Path::new(&source.info.root_path),
+                "stream source unreachable",
+            );
+            false
+        }
+    };
     if !reachable {
         return Err(StreamError::Unavailable(format!(
             "source unreachable for track {track_id}: {}",

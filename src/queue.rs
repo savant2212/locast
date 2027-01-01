@@ -557,6 +557,14 @@ pub async fn on_skip(
     planning: &PlanningCtx<'_>,
 ) -> anyhow::Result<()> {
     repo::evict_queue_item(pool, user_id, track_id).await?;
+    // Degraded roots replan before the head is promoted (task-5.2 drill
+    // round 4): promoting first would carry a stale unplayable upcoming
+    // pick into now-playing even though the refill is about to evict it.
+    // replace_unplayable_upcoming is idempotent, so refill's own call
+    // still runs unchanged for the non-degraded path.
+    if planning.any_root_degraded() {
+        replace_unplayable_upcoming(pool, user_id, planning).await?;
+    }
     let items = repo::get_queue(pool, user_id).await?;
     if !items.iter().any(|i| i.state == "playing")
         && items.iter().any(|i| i.state == "upcoming")
