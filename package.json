@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "esbuild ts/main.ts --bundle --format=esm --target=es2022 --outfile=static/app.js && esbuild ts/enroll.ts --bundle --format=esm --target=es2022 --outfile=static/enroll.js && node scripts/vendor.mjs",
-    "test": "node scripts/test-quality.mjs && node scripts/test-cache.mjs && node scripts/test-streamskip.mjs"
+    "test": "node scripts/test-quality.mjs && node scripts/test-cache.mjs && node scripts/test-streamskip.mjs && node scripts/test-offlinefallback.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",

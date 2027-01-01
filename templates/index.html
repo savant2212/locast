@@ -81,7 +81,16 @@
           <input id="cap-input" type="number" min="100" max="2000" step="10"
                  value="250">
           <button id="btn-cap" type="button">Apply</button>
+          <label for="fallback-toggle">Offline fallback</label>
+          <input id="fallback-toggle" type="checkbox" checked>
         </div>
+        <p class="hint">
+          Offline fallback keeps the radio playing from cached tracks
+          when the server is unavailable. Turn it off to surface server
+          errors directly — useful while debugging degraded states
+          (the fallback can otherwise mask them). The cache itself
+          (prefetch, pins) keeps working either way.
+        </p>
       </section>
 
       <!-- ListenBrainz history import (Decision 13; task 9.3): upload

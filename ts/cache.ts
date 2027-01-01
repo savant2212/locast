@@ -458,6 +458,27 @@ export async function pinnedOverCap(): Promise<boolean> {
   return pinned > capMb * 1024 * 1024;
 }
 
+// ------------------------------------------------------ fallback setting
+
+/// Per-device "offline fallback" setting (resilient-offline-fallback,
+/// task 1.2): whether the PWA may fall back to the local cache when the
+/// server is unavailable or unhealthy. Default on; disabling it keeps
+/// full observability of server faults (the fallback would mask them
+/// during degraded-state debugging). The setting gates failure-fallback
+/// only: cache, prefetch, pin, and per-track cache-first playback are
+/// unaffected.
+export async function getOfflineFallback(): Promise<boolean> {
+  const setting = await idbGet<{ enabled: boolean }>(
+    "settings",
+    "offline-fallback",
+  );
+  return setting?.enabled ?? true;
+}
+
+export async function setOfflineFallback(enabled: boolean): Promise<void> {
+  await idbPut("settings", { enabled }, "offline-fallback");
+}
+
 // ------------------------------------------------------------- queue mirror
 
 export async function saveQueueMirror(

@@ -28,6 +28,7 @@ import {
   getCachedMeta,
   getCapMb,
   getFlag,
+  getOfflineFallback,
   getRecentPlays,
   initCache,
   listCached,
@@ -43,6 +44,7 @@ import {
   saveQueueMirror,
   setCapMb,
   setFlag,
+  setOfflineFallback,
   UPGRADE_MIN_KBPS,
   type PendingEvent,
   type TrackMeta,
@@ -190,11 +192,32 @@ function errMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/// POST a mirrored feedback event and ack-clean the mirror on success.
+/// Throws on a failed response — the pending mirror stays for the next
+/// sync attempt (Decision 14 / task 6.5). `keepalive` lets unload-time
+/// events (partial) survive page teardown.
+async function postFeedbackEvent(ev: PendingEvent): Promise<void> {
+  const res = await fetch("/api/me/feedback", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    keepalive: true,
+    body: JSON.stringify(ev),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `feedback ${ev.type} failed (${res.status})`);
+  }
+  try {
+    await removePendingEvent(ev.eventId);
+  } catch {
+    /* best-effort ack cleanup */
+  }
+}
+
 /// Pinned feedback payload (Decision 14), mirrored into IndexedDB before
 /// sending: if the request fails the event survives for later sync
 /// (task 6.5); the server dedupes by client UUID, so replays are
-/// idempotent. `keepalive` lets unload-time events (partial) survive
-/// page teardown.
+/// idempotent.
 async function sendFeedback(
   type: string,
   extra: { listenedPositionMs?: number | null; durationMs?: number | null } = {},
@@ -214,22 +237,7 @@ async function sendFeedback(
   } catch {
     /* cache unavailable: online-only event */
   }
-  const res = await fetch("/api/me/feedback", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    keepalive: true,
-    body: JSON.stringify(ev),
-  });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    // The pending mirror stays for the next sync attempt.
-    throw new Error(data.error || `feedback ${type} failed (${res.status})`);
-  }
-  try {
-    await removePendingEvent(ev.eventId);
-  } catch {
-    /* best-effort ack cleanup */
-  }
+  await postFeedbackEvent(ev);
 }
 
 function updateFeedbackButtons(): void {
@@ -519,8 +527,11 @@ function setupMediaSession(): void {
 }
 
 /// Fetch the queue JSON; surfaces 401/errors and returns null. A
-/// network-level failure (offline/unreachable server) enters offline
-/// mode (task 6.5) instead of just reporting the error.
+/// network-level failure (offline/unreachable server) or a server error
+/// (5xx) enters offline mode (task 6.5; resilient-offline-fallback task
+/// 1.1 — the probe semantics of the queue endpoint itself) instead of
+/// just reporting the error, unless the per-device setting disables
+/// fallback (then the honest status stands).
 async function fetchQueue(): Promise<QueueResponse | null> {
   try {
     const res = await fetch("/api/me/queue");
@@ -528,14 +539,18 @@ async function fetchQueue(): Promise<QueueResponse | null> {
       bodyEvent("locast:unauthenticated");
       return null;
     }
-    if (!res.ok) throw new Error(`queue fetch failed (${res.status})`);
+    if (!res.ok) {
+      // 5xx: the server is reachable but failing — an unhealthy probe
+      // result (resilient-offline-fallback task 1.1).
+      if (res.status >= 500 && (await tryEnterFallback())) return null;
+      throw new Error(`queue fetch failed (${res.status})`);
+    }
     return (await res.json()) as QueueResponse;
   } catch (err) {
     // fetch() rejects with TypeError on network-level failures; HTTP
     // errors (thrown above as Error) mean the server is reachable.
     if (err instanceof TypeError || !navigator.onLine) {
-      await enterOfflineMode();
-      return null;
+      if (await tryEnterFallback()) return null;
     }
     setStatus(`Queue unavailable: ${errMessage(err)}`);
     return null;
@@ -632,7 +647,20 @@ async function onEnded(): Promise<void> {
       setStatus("Queue is empty — the catalog may need more tracks.");
     }
   } catch (err) {
+    // Resilient fallback (resilient-offline-fallback task 1.1): the
+    // advance failed while online — probe before halting. The
+    // completion is not recorded server-side (matching offline
+    // semantics); the finished track must not hold the floor.
+    const probe = await probeServerHealth();
+    if (probe === "unauthenticated") return;
+    if (probe === "offline" && (await tryEnterFallback({ advance: true }))) {
+      return; // fallback engaged; the offline head takes over
+    }
+    // Healthy server (or fallback disabled): the completion may have
+    // been processed late (response timeout) — refresh once to follow
+    // the head; an unchanged head keeps the honest status.
     setStatus(`Advance failed: ${errMessage(err)}`);
+    await refresh();
   }
 }
 
@@ -646,15 +674,46 @@ async function onSkip(): Promise<void> {
   const durationMs = Number.isFinite(audio.duration)
     ? Math.floor(audio.duration * 1000)
     : null;
+  // Built inline (not via sendFeedback) so the failure path converges
+  // without re-mirroring: the pending mirror written here is the single
+  // record of this skip (resilient-offline-fallback task 1.1 — a retry
+  // POST would keep one UUID, never double-skip on flush).
+  const ev: PendingEvent = {
+    eventId: crypto.randomUUID(),
+    clientTimestamp: Date.now(),
+    trackId,
+    type: "skip",
+    listenedPositionMs: positionMs,
+    durationMs,
+    pickReason: current.pickReason,
+  };
   try {
-    await sendFeedback("skip", { listenedPositionMs: positionMs, durationMs });
+    await addPendingEvent(ev).catch(() => {
+      /* cache unavailable: online-only event */
+    });
+    await postFeedbackEvent(ev);
   } catch (err) {
-    if (!offlineMode) {
+    if (offlineMode) {
+      // Already offline: the event is mirrored as pending for sync
+      // (task 6.5); continue with the cached queue.
+    } else {
+      // Resilient fallback (resilient-offline-fallback task 1.1): the
+      // skip failed while online — probe the server before halting.
+      // The event is already mirrored as pending; it syncs on recovery.
+      const probe = await probeServerHealth();
+      if (probe === "unauthenticated") return;
+      if (probe === "offline" && (await tryEnterFallback({ advance: true }))) {
+        // Fallback engaged and the skip intent yielded the floor to the
+        // offline head; playback continues from cache.
+        return;
+      }
+      // Healthy server (or fallback disabled): the skip is mirrored but
+      // unconfirmed — refresh once; a late-processed skip lands on the
+      // new head, an unchanged head keeps the honest status.
       setStatus(`Skip failed: ${errMessage(err)}`);
+      await refresh();
       return;
     }
-    // Offline: sendFeedback mirrored the event as pending for sync
-    // (task 6.5); continue with the cached queue.
   }
   // Recent-play mirror (Decision 7): offline selection avoids tracks
   // just played/skipped.
@@ -823,6 +882,54 @@ async function runUpgradePass(upcoming: UpcomingItem[]): Promise<void> {
 // htmx network swaps are disabled (main.ts guards `htmx:configRequest`),
 // the queue is built from IndexedDB cache state, and feedback events are
 // mirrored as pending for sync on reconnect.
+//
+// Resilient fallback (resilient-offline-fallback task 1.1): entry is no
+// longer limited to network-level failure — every online playback-path
+// failure (stream error, skip-feedback failure, advance failure,
+// queue-fetch HTTP error) converges on the server-health probe, so a
+// reachable-but-failing server (503/504 window) also falls back to the
+// cached queue instead of halting. The per-device setting (task 1.2)
+// gates entry on every trigger: disabled = classic halt with honest
+// statuses, keeping degraded debugging observable.
+
+/// Whether failure-fallback may engage (per-device setting, default on;
+/// resilient-offline-fallback task 1.2). Loaded at init; the settings UI
+/// toggle writes it.
+let fallbackEnabled = true;
+
+/// Server-health probe (resilient-offline-fallback task 1.1): failure
+/// paths converge here. The queue endpoint answers healthy (reachable
+/// and answering), offline (network error or server error — 5xx), or
+/// unauthenticated (401 — the auth-flow event already fired; never
+/// offline).
+type ProbeResult = "healthy" | "offline" | "unauthenticated";
+async function probeServerHealth(): Promise<ProbeResult> {
+  try {
+    const res = await fetch("/api/me/queue");
+    if (res.status === 401) {
+      bodyEvent("locast:unauthenticated");
+      return "unauthenticated";
+    }
+    return res.status >= 500 ? "offline" : "healthy";
+  } catch {
+    return "offline";
+  }
+}
+
+/// Enter the cached-queue fallback when enabled. Returns whether the
+/// fallback engaged — false means the setting disables it and the
+/// caller surfaces the honest error instead (debugging observability:
+/// fallback never masks a server fault while disabled). `advance`: the
+/// current track yields the floor — the offline head starts even when
+/// the current track is cached (the skip/advance failure paths and an
+/// ended track must not sit on it).
+async function tryEnterFallback(
+  opts: { advance?: boolean } = {},
+): Promise<boolean> {
+  if (!fallbackEnabled) return false;
+  await enterOfflineMode(opts);
+  return true;
+}
 
 export function isOffline(): boolean {
   return offlineMode || !navigator.onLine;
@@ -848,24 +955,32 @@ async function buildOfflineQueue(exclude: string | null): Promise<string[]> {
 
 /// Enter offline mode: build the cached queue and keep playback going.
 /// Idempotent — repeated network failures don't rebuild mid-flow.
-async function enterOfflineMode(): Promise<void> {
+/// `advance`: the current track yields the floor (resilient-offline-
+/// fallback) — the offline head starts even when the current track is
+/// cached, so a skip/advance failure or an ended track never sits on it.
+async function enterOfflineMode(opts: { advance?: boolean } = {}): Promise<void> {
   if (offlineMode) return;
+  const advance = opts.advance === true;
   offlineMode = true;
   document.body.dispatchEvent(new Event("locast:offline"));
   offlineQueue = await buildOfflineQueue(current?.trackId ?? null);
   // A currently-playing cached track continues untouched; otherwise
-  // start from the offline head.
+  // start from the offline head. With `advance`, the current track
+  // yields regardless (it failed, was skipped, or ended).
   const currentCached =
+    !advance &&
     current != null &&
     (await getCachedMeta(current.trackId).catch(() => undefined)) != null;
+  let resumed = currentCached;
   if (!currentCached && offlineQueue.length > 0) {
     const next = offlineQueue.shift() ?? null;
     if (next != null) {
       await loadTrack(next, knownReasons.get(next) ?? [], { detour: true });
+      resumed = true;
     }
   }
   setStatus(
-    current != null || offlineQueue.length > 0
+    (advance ? resumed : current != null) || offlineQueue.length > 0
       ? "Offline — playing from cache."
       : "Offline — no cached tracks available.",
   );
@@ -1011,6 +1126,20 @@ export async function cacheCapMb(): Promise<number> {
   return getCapMb().catch(() => DEFAULT_CAP_MB);
 }
 
+/// Whether failure-fallback is enabled (per-device setting;
+/// resilient-offline-fallback task 1.2).
+export async function offlineFallbackEnabled(): Promise<boolean> {
+  return getOfflineFallback();
+}
+
+/// User-settable failure-fallback toggle (per-device, default on):
+/// gates entry to offline mode on every trigger — the cache itself
+/// (prefetch, pin, per-track cache-first playback) is unaffected.
+export async function setOfflineFallbackEnabled(enabled: boolean): Promise<void> {
+  await setOfflineFallback(enabled);
+  fallbackEnabled = enabled;
+}
+
 /// User-settable cap (Decision 7): clamp + persist + enforce; warn when
 /// pinned total exceeds the new cap (unpins required — never auto-evict
 /// pinned content).
@@ -1095,18 +1224,27 @@ export async function init(user: { userId: string }): Promise<void> {
       offlineAdvance();
       return;
     }
-    if (!navigator.onLine) {
-      void enterOfflineMode();
-      return;
-    }
-    // Server reachable, stream failed. During a library outage a cold rung
-    // answers 503 (degraded-mode-caching, design Decision 7): skip and
-    // advance so the radio keeps playing instead of stalling on "try
-    // again". Skip is the existing advance primitive — the server hook
-    // evicts, promotes and refills, and that refill is what lets
-    // degraded-mode planning replace the unplayable entry.
+    // Resilient fallback (resilient-offline-fallback task 1.1): every
+    // online playback failure converges on the server-health probe.
+    // During a library outage a cold rung answers 503 (degraded-mode-
+    // caching, design Decision 7) — a healthy server keeps the server
+    // skip path (its degraded replans + warm set are what solve the
+    // outage); an unreachable/failing server can neither skip nor
+    // advance, so the cached-queue fallback takes over (gated by the
+    // per-device setting; off = classic halt with honest statuses).
     setStatus("Stream unavailable — skipping to the next track.");
-    void onSkip();
+    void (async () => {
+      const probe = await probeServerHealth();
+      if (probe === "unauthenticated") return;
+      if (probe === "offline" && (await tryEnterFallback({ advance: true }))) {
+        return; // fallback engaged; it continues playback from cache
+      }
+      // Healthy server (or fallback disabled): skip is the existing
+      // advance primitive — the server hook evicts, promotes and
+      // refills, and that refill is what lets degraded-mode planning
+      // replace the unplayable entry.
+      void onSkip();
+    })();
   });
   // Continuous setPositionState feed for head-unit progress bars
   // (Decision 15 interim): timeupdate plus the metadata events.
@@ -1195,6 +1333,10 @@ export async function init(user: { userId: string }): Promise<void> {
   } catch {
     /* cache unavailable: online-only playback */
   }
+
+  // Per-device fallback setting (resilient-offline-fallback task 1.2):
+  // default on; load failure (cache unavailable) keeps the default.
+  fallbackEnabled = await getOfflineFallback().catch(() => true);
 
   // Offline fallback (task 6.5): reconnect syncs pending feedback and
   // resumes the server queue; events queued by a previous session sync

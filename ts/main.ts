@@ -47,6 +47,9 @@ async function showPlayer(user: SessionUser): Promise<void> {
   ($("cap-input") as HTMLInputElement).value = String(
     await player.cacheCapMb(),
   );
+  // Per-device fallback setting (resilient-offline-fallback task 1.2).
+  ($("fallback-toggle") as HTMLInputElement).checked =
+    await player.offlineFallbackEnabled();
   // htmx loads the server-rendered queue partial (task 6.1).
   document.body.dispatchEvent(new Event("queueLoad"));
   void updateCacheStatus();
@@ -131,6 +134,10 @@ async function boot(): Promise<void> {
   });
   $("btn-pin").addEventListener("click", () => void onPinClick());
   $("btn-cap").addEventListener("click", () => void onCapApply());
+  $("fallback-toggle").addEventListener("change", () => {
+    const input = $("fallback-toggle") as HTMLInputElement;
+    void player.setOfflineFallbackEnabled(input.checked);
+  });
   // The player controller reports expired/revoked sessions and cache
   // changes (prefetch/upgrade/pin/cap results).
   document.body.addEventListener("locast:unauthenticated", () =>
