@@ -2,8 +2,8 @@
 
 ## 1. Image build files
 
-- [ ] 1.1 Add `.dockerignore` excluding `target/`, `node_modules/`, `.git`, `.data/`, runtime state (`locast.db*`, `backups/`, `imports-spool/`, `cache/`), and the gitignored prebuilt bundles (`static/app.js`, `static/enroll.js`, `static/htmx.min.js`) so stage 1 regenerates them. Verify: build context is slim; a full `docker build` completes without these paths present.
-- [ ] 1.2 Add the two-stage `Dockerfile`: builder `rust:alpine` with `apk add build-base nodejs npm`, `npm ci`, `npm run build`, `cargo build --release` (musl-native; build-base covers the bundled-SQLite C compile; optional binary strip); runtime pinned `alpine` with `apk add --no-cache ffmpeg ca-certificates tzdata`, non-root `locast` user, `WORKDIR /app`, binary + full `static/` tree copied in, `ENV LOCAST_ADDR=0.0.0.0:8080`, `EXPOSE 8080`, `HEALTHCHECK` via busybox `wget -qO- .../healthz` (liveness — never `/readyz`), `USER locast`. Verify: build succeeds on a Linux host; `file`/`ldd` on the binary confirms musl/static; runtime image contains no node/cargo/rust toolchain.
+- [x] 1.1 Add `.dockerignore` excluding `target/`, `node_modules/`, `.git`, `.data/`, runtime state (`locast.db*`, `backups/`, `imports-spool/`, `cache/`), and the gitignored prebuilt bundles (`static/app.js`, `static/enroll.js`, `static/htmx.min.js`) so stage 1 regenerates them. Verify: build context is slim; a full `docker build` completes without these paths present.
+- [x] 1.2 Add the two-stage `Dockerfile`: builder `rust:alpine` with `apk add build-base nodejs npm`, `npm ci`, `npm run build`, `cargo build --release` (musl-native; build-base covers the bundled-SQLite C compile; optional binary strip); runtime pinned `alpine` with `apk add --no-cache ffmpeg ca-certificates tzdata`, non-root `locast` user, `WORKDIR /app`, binary + full `static/` tree copied in, `ENV LOCAST_ADDR=0.0.0.0:8080`, `EXPOSE 8080`, `HEALTHCHECK` via busybox `wget -qO- .../healthz` (liveness — never `/readyz`), `USER locast`. Verify: build succeeds on a Linux host; `file`/`ldd` on the binary confirms musl/static; runtime image contains no node/cargo/rust toolchain.
 
 ## 2. Deployment wiring
 
@@ -12,8 +12,8 @@
 
 ## 3. Registry and CI
 
-- [ ] 3.1 Add `.github/workflows/docker.yml`: triggers `push` on `master` + tags `v*`, plus `workflow_dispatch`; PRs build without pushing. `permissions: { contents: read, packages: write }`; `docker/login-action` with the built-in `GITHUB_TOKEN`, `docker/metadata-action` tag scheme (master → `:edge`/`:latest`/short-sha; `v*` → semver + `:latest`), `docker/build-push-action` with amd64 and `cache-from/to: type=gha,mode=max`. Verify: workflow is valid (actionlint or equivalent); a `master` push (or dispatch) publishes the image and the designed tags appear on `ghcr.io/savant2212/locast`.
-- [ ] 3.2 Verify the publish path end-to-end: the package is public, an **anonymous** pull works from a clean host with no `docker login`, and the pulled digest matches the workflow run. Verify: evidence recorded (pull + run smoke; on the Linux server or any clean host).
+- [x] 3.1 Add `.github/workflows/docker.yml`: triggers `push` on `master` + tags `v*`, plus `workflow_dispatch`; PRs build without pushing. `permissions: { contents: read, packages: write }`; `docker/login-action` with the built-in `GITHUB_TOKEN`, `docker/metadata-action` tag scheme (master → `:edge`/`:latest`/short-sha; `v*` → semver + `:latest`), `docker/build-push-action` with amd64 and `cache-from/to: type=gha,mode=max`. Verify: workflow is valid (actionlint or equivalent); a `master` push (or dispatch) publishes the image and the designed tags appear on `ghcr.io/savant2212/locast`.
+- [x] 3.2 Verify the publish path end-to-end: the package is public, an **anonymous** pull works from a clean host with no `docker login`, and the pulled digest matches the workflow run. Verify: evidence recorded (pull + run smoke; on the Linux server or any clean host).
 
 ## 4. Documentation
 

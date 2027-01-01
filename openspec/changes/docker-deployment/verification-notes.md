@@ -68,3 +68,77 @@ aarch64/riscv64 note). Format consistent with neighboring ops sections.
   stay in context (compile-time embed) — it does.
 - Base-image pins verified against Docker Hub: alpine 3.25 = current stable;
   `rust:1.101-alpine3.25` tag exists.
+
+## CI bring-up and first publish (2027-01-01, runs on GitHub)
+
+- **SHA-256 checkout blocker**: this repo uses SHA-256 object IDs
+  (`extensions.objectFormat=sha256`). `actions/checkout@v4` inits the
+  runner repo SHA-1 — runs 53061687121 (both attempts) and 53062918155
+  died at Checkout (`couldn't find remote ref <sha>`, then
+  `mismatched algorithms: client sha1; server sha256`). The format-detect
+  fix shipped in checkout v6.0.3 (actions/checkout#2439); v4/v5 latest
+  lack it. Bumped to **checkout@v7** (commit 50a9813) — run 53063135605
+  succeeded end-to-end.
+- **Dummy-binary catch**: the first published image (digest
+  `e04fbf8a…`) shipped a **434 KB stripped `fn main() {}` stub** — context
+  source mtimes predate the dummy-build artifacts, so cargo considered the
+  locast crate fresh and never recompiled it. Fixed with
+  `cargo clean -p locast` before the real build (commit c3a138a); rebuild
+  run 53064248778 succeeded (~3 min — GHA layer cache working). The
+  published binary is a **17.4 MB ELF musl** executable.
+- **Tags**: first publish showed `edge`, `latest`, `sha-50a9813` — the
+  designed scheme (master → edge/latest/short-sha). Current latest =
+  digest `sha256:02d60f7c…`, matching the VPS pull exactly (task 3.2).
+- **Image**: 149 MB total; pulls fine on the VPS's **Docker 18.06.1-ce**
+  (no upgrade needed — buildx output is 18.06-compatible). Runtime image
+  contains no node/npm/cargo/rustc/gcc/cc/ld (checked in-container,
+  exit 127 on all).
+
+## VPS deployment — infra-first (2027-01-01, savant@vps.savant.so)
+
+Server facts: Debian 13 x86_64, Docker 18.06 (no compose plugin — the
+documented `docker run` path is the operative one), nginx 1.26.3 on
+80/443, 31G free, `savant` uid 1000 = the image's `locast` uid 1000
+(no chown needed for the bind volumes).
+
+- `/opt/locast/{data,cache,backups,library,nginx}` created; `locast.toml`
+  written (placeholder root `/library`, webauthn/origins for
+  locast.savant.so, loopback trusted-proxy CIDRs).
+- Container: `docker run -d --name locast --restart unless-stopped
+  -p 127.0.0.1:8080:8080 -e LOCAST_CONFIG=… + 5 volume mounts` — **Up,
+  healthcheck healthy, 0 restarts**, running as `locast` (uid 1000).
+  Host bind is loopback-only (nginx is the sole entry point).
+- Smoke (host loopback): `/healthz` 200 `{"status":"ok"}`; `/readyz`
+  all checks ok (migrations applied, ffmpeg/ffprobe, root readable,
+  cache writable); index 200 (4706 B); `/static/app.js` 200 (45260 B —
+  byte-identical size to the local esbuild build); in-container
+  `locast status`: **ready**, warm 0/0 (empty catalog), degraded: no;
+  container egress HTTPS ok (wget example.com); db files created in
+  `/opt/locast/data` (owner matches container uid).
+- Two operational missteps caught and fixed en route (both mine, both
+  now documented by their failure modes): first `docker run` omitted
+  `-e LOCAST_CONFIG` (defaults → relative db in the root-owned /app →
+  SQLITE_CANTOPEN crash loop; the compose.example.yml run-fallback
+  carries the flag correctly); `trusted_proxy_cidrs` needs CIDR
+  notation (`127.0.0.1/32`, `::1/128`) — validation rejected bare IPs.
+
+## nginx handoff (staged, needs sudo)
+
+`/opt/locast/nginx/locast.savant.so.conf` staged (HTTP vhost, proxy to
+127.0.0.1:8080, `client_max_body_size 55m` > the 50 MiB import cap).
+DNS `locast.savant.so → 194.67.223.64` already resolves (this VPS);
+the existing letsencrypt cert is NOT a wildcard (SAN: vps.savant.so
+only), so locast.savant.so needs its own certbot run. Install commands
+handed to the user (sudo password required — not runnable by the agent).
+
+## Still open (library-dependent)
+
+- 2.1 — `docker compose config` validation: no compose binary exists in
+  any available environment (VPS is 18.06 without the plugin; dev Mac has
+  no runtime). YAML parses, structure manually reviewed, and the
+  docker-run fallback derived from the same example is proven working on
+  the server. Left unchecked pending a compose-capable host or user
+  acceptance of the equivalent evidence.
+- 5.1 (stream serving) / 5.2 (outage contract) — need the library mount
+  (user: "library will be mounted later"). Everything else in 5.1 is
+  verified (start non-root, healthz/readyz, root readable, egress HTTPS).
