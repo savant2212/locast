@@ -171,6 +171,53 @@ sessions server-local:
 cargo run -- session create <login>
 ```
 
+### Native Android clients: why a custom build needs its signing key listed
+
+The Android client authenticates through the platform Credential Manager,
+and a native ceremony has no web origin: GMS stamps `clientDataJSON.origin`
+with `android:apk-key-hash:<base64url(SHA-256 of the APK signing
+certificate)>` instead of an `https://…` origin. Two trust points key off
+that signing certificate, and both must list it:
+
+1. **Device side (Digital Asset Links).** GMS validates the relying-party
+   id against `https://<rp-id>/.well-known/assetlinks.json` before any
+   ceremony: the file must carry the app's package name and the installed
+   APK's certificate SHA-256, or creation fails with
+   `[50152] RP ID cannot be validated` before the biometric prompt.
+2. **Server side (facet origins).** `webauthn.native_origins` (config,
+   exact-match) must list the facet string, or verification rejects the
+   credential with the origin-mismatch error.
+
+Consequence: a **custom-built APK** — someone else's keystore, an F-Droid
+rebuild, any other channel — carrying the same package id fails at both
+gates unless its certificate is added. That is the point, not a defect:
+listing a hash is the trust delegation itself (trusting that key to mint
+passkeys for this relying party). WebAuthn L3 §13.4.9 explicitly
+contemplates companion-native origin lists; there is deliberately no
+"trust any apk-key-hash" wildcard — it would delete the server-side
+defense layer (and can't be expressed in webauthn-rs's exact-match origin
+list anyway).
+
+Adding a signing key (e.g. moving from the debug keystore to a release
+one): take the certificate SHA-256 and write it in both places —
+colon-hex in `assetlinks.json`'s `sha256_cert_fingerprints`, and the same
+hash base64url-prefixed in `native_origins`:
+
+```sh
+keytool -list -v -keystore my-release.keystore | grep "SHA256:"
+# C4:30:6D:… -> base64url for the facet form:
+python3 -c "import base64;print(base64.urlsafe_b64encode(bytes.fromhex('C4306D…'.replace(':',''))).decode().rstrip('='))"
+```
+
+`assetlinks.json` is served straight by nginx (Google caches DAL
+responses up to ~an hour, so a fix can take that long to show on a
+device); `native_origins` is read at startup — restart the service after
+editing. What never needs touching: version or build changes under the
+same key. What does: key rotation (re-list old + new during a transition;
+both lists accept multiple entries). If a build ever mismatches, the app
+logs the stamped facet (`enroll: clientDataJSON origin: …`) so the gap is
+one log line, not a hunt.
+
 ## Admin web view (dedupe review + catalog + bad metadata)
 
 The authenticated minimal admin web view (design.md Decision 10) lives at
