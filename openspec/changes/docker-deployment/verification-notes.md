@@ -246,8 +246,35 @@ Cutover (container stopped -> lazy umount of the old mount, a stuck
 D-state find held it -> fstab //10.0.0.2/music -> mount -> start)
 verified: HTTP responsive during scan (healthz 200/7 ms — the starvation
 fix holding), scan resumed with catalog preserved, fill warmed 5
-artifacts / 9 pending — first-ever warm artifacts on the VPS. Tasks
-5.1/5.2 remain open pending playback verification on warmed tracks.
+artifacts / 9 pending — first-ever warm artifacts on the VPS.
+
+## Task 5.1 — server smoke + playback (verified 2027-01-01)
+
+On the VPS (image pulled from GHCR; container healthy; non-root):
+
+- All original smoke items hold through the A1 cutover: /healthz 200,
+  /readyz reflects real state, library root readable by the container
+  user (the scan indexes it), outbound HTTPS ok.
+- Isolation acceptance (task 6.1) re-verified in the same window: HTTP
+  responsive (healthz 200/1.9 ms) while scans run against the mounted
+  share.
+- Playback: user logged in via passkey ("passkey login established a
+  session" in the logs) and played a track through the web UI over
+  https://locast.savant.so — user-confirmed.
+- Transcode pipeline proven end-to-end over the tunnel: fill warmed 45
+  artifacts (0.3 GiB) — each an ffmpeg transcode reading the source over
+  the WireGuard tunnel at the 256 KiB/s pace cap (~1 track/30 s). This
+  is the cache-lane transcode path on-demand serving shares.
+- Note: locast does not log per-request stream serving at INFO, so the
+  user-side confirmation is the primary evidence for the HTTP serve
+  path; the fill artifacts + session log corroborate the pipeline.
+
+Finding (data, not deployment): 3 files under "Motörhead (mp3)" are
+skipped — "ffprobe missing duration" (no duration field in ffprobe's
+format output for those files). They stay unindexed until a duration
+fallback exists (candidate future change: derive duration from stream
+codec + size, or parse ffprobe stream-level fields). Scan otherwise
+healthy: 997+ tracks indexed and climbing at ~20/min over the tunnel.
 
 Follow-up notes (deliberately not in this change): `sampled_fingerprint`
 reads the whole file but hashes only head + last 1 MiB — a seek-based read

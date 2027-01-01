@@ -21,7 +21,7 @@
 
 ## 5. Linux-server verification
 
-- [ ] 5.1 Pull the published image on the target Linux server and smoke-test: container starts as non-root, `/healthz` returns 200, `/readyz` reflects real state, the music root is readable by the container user, one track stream serves (cached and on-demand), an outbound HTTPS call succeeds (MusicBrainz reachability / enrichment probe). Verify: evidence recorded (commands + outputs) — runs on the server; agent-assisted or user-run, whichever access exists.
+- [x] 5.1 Pull the published image on the target Linux server and smoke-test: container starts as non-root, `/healthz` returns 200, `/readyz` reflects real state, the music root is readable by the container user, one track stream serves (cached and on-demand), an outbound HTTPS call succeeds (MusicBrainz reachability / enrichment probe). Verify: evidence recorded (commands + outputs) — runs on the server; agent-assisted or user-run, whichever access exists. (Evidence: verification-notes "Task 5.1" section — passkey session + user-confirmed playback + 45 fill artifacts proving the transcode path over the tunnel.)
 - [ ] 5.2 Outage contract check on the server: with the music mount unavailable, `/healthz` stays green (no healthcheck-driven restart), `/readyz` reports the degraded root, a cached stream still serves. Verify: evidence recorded; confirms design decision 4 end-to-end.
 - [x] 5.3 Quality gate unchanged: `cargo test` green at the 7-warning baseline and `npm test` suites green. Verify: suite output recorded in verification notes. (The verification-driven source fix under task 6.1 re-ran the gate: 222 passed / 0 failed, 6 warnings — none new.)
 
