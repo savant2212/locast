@@ -27,4 +27,4 @@
 
 ## 6. Closeout
 
-- [ ] 6.1 Full device pass (auth → playback → outage → recovery → toggle-off) on the Android 11 test device; record evidence in the change's verification-notes.md; `flutter analyze` + dart tests green; server confirmed unchanged (no new endpoints; PWA regression check). Archive via openspec (sync the `android-app` delta into the main spec).
+- [x] 6.1 Full device pass (auth → playback → outage → recovery → toggle-off) on the Android 11 test device; record evidence in the change's verification-notes.md; `flutter analyze` + dart tests green; server confirmed unchanged (no new endpoints; PWA regression check). Archive via openspec (sync the `android-app` delta into the main spec). *(Pass run on dev2 (A142/Android 17) by user decision — the moto pass can follow; all legs witnessed incl. organic cap-eviction evidence; server scope verified app/+openspec/-only; see verification notes.)*

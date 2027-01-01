@@ -600,3 +600,70 @@ Drill findings (recorded, not blocking):
 - The recovery probe detected recovery within one 30s cycle after the
   network returned; no connectivity-event hook is needed for the gate
   (the bounded poll covers server-side and device-side recovery).
+
+## 6.1 — Full device pass + closeout (2027-01-02)
+
+Device note: the task names the Android 11 test device (moto g(9)
+plus); the user elected to run the consolidated pass on dev2 (A142,
+Android 17) for practicality — the moto pass can follow. The app code,
+server and drill legs are identical; the moto-specific platform
+limitation (2.3) does not affect any 6.1 leg (playback needs no
+assertion).
+
+Pass legs (A142 against the VPS, one continuous session):
+
+- **Auth**: session live — the app launched authenticated (endpoint +
+  user line, API accepted the session cookie, playback followed). The
+  full logout/re-enroll ceremony was drilled in 2.x.
+- **Playback**: transport round-trip via media keys (PAUSED →
+  PLAYING); cache-first heads played from file throughout. Bonus
+  evidence the pass caught organically: two large prefetch downloads
+  (93.3 + 111.8 MB) grew the cache past the 250 MB cap → write-path
+  eviction fired exactly per policy: the five oldest unpinned
+  non-upcoming records went first (including the now-playing track's
+  record — it was the queue head, outside the upcoming window), then
+  the upcoming window's tail (the just-downloaded track), stopping as
+  soon as under cap (152.0 MB; records/blobs consistent 5/5), the
+  pinned track kept. This complements the 4.1 planted-pressure drill
+  with organic growth under real prefetch traffic.
+- **Outage**: wifi+data off → skip converged via the probe to the
+  fallback; the finished head yielded and the **pinned track took the
+  floor first in selection order** (The Uncanny Valley from file)
+  with "Offline — playing from cache." + the Offline indicator.
+- **Recovery**: the 30s probe exited offline within one cycle after
+  the network returned ("Server recovered — resuming the server
+  queue after this track."); the pending flush sent the mirrored
+  skip and the **server processed the late skip** (head moved —
+  UUID-dedupe idempotent replay).
+- **Boundary**: skipping during the deferral posted no feedback for
+  the detour track (pending stayed empty) and resumed the server
+  queue onto the next head (from cache). Witnessed twice in the pass
+  (the second recovery's flushed skip moved the head, so the boundary
+  landed on a different track than the 5.1 drill's edge).
+- **Toggle-off**: fallback off + outage → honest halt ("Queue
+  unavailable: cannot reach …"), no offline mode, playback continued
+  on the same track, the skip stayed mirrored for the next sync
+  cycle, cache/prefetch/pin unaffected. Toggle restored to on.
+
+Closeout checks:
+
+- `flutter analyze`: no issues; `flutter test`: **108/108**.
+- Server confirmed unchanged: every file touched since the last push
+  (`33e9b09`) is under `app/` or `openspec/` — no server, ts/ (PWA)
+  or deploy changes; no new endpoints (the native app uses the
+  existing contract: queue/advance/feedback/stream/catalog/healthz +
+  the webauthn native-origin config from the server-side change).
+- PWA regression smoke: index 200, unauthenticated queue → 401,
+  healthz ok, container healthy (3h uptime).
+
+Pass findings (recorded, not blocking):
+
+- The cache sheet's switch position shifts with the sheet content
+  (warning rows above it) — UI drills must re-derive bounds every
+  time (one missed tap mid-pass; recovered and re-run).
+- A late-flushed skip can promote the track the detour is already
+  playing (5.1 drill) or move the head past it (this pass) — both
+  are reference-identical semantics; the boundary mechanics hold
+  either way.
+- Organic cap enforcement under real prefetch growth behaves exactly
+  per the ported policy (see the playback leg above).
