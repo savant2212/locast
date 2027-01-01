@@ -216,7 +216,7 @@ pub async fn feedback_handler(
                         tracing::error!(error = %e, "queue feedback hook failed");
                     }
                     // Eviction + refill may have shifted the head.
-                    crate::queue::prewarm_head(&state, &user.0.id).await;
+                    crate::queue::prewarm_head(state.clone(), &user.0.id);
                 }
                 "dislike" => {
                     if let Err(e) =
@@ -226,7 +226,7 @@ pub async fn feedback_handler(
                         tracing::error!(error = %e, "queue feedback hook failed");
                     }
                     // Upcoming eviction + refill may have shifted the head.
-                    crate::queue::prewarm_head(&state, &user.0.id).await;
+                    crate::queue::prewarm_head(state.clone(), &user.0.id);
                 }
                 _ => {}
             }

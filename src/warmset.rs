@@ -403,7 +403,16 @@ pub async fn resolve_source(
     track_id: &str,
 ) -> Option<crate::stream::SourceChoice> {
     let source = resolve_choice(pool, local_roots, track_id).await?;
-    if !source.abs_path.is_file() {
+    // The reachability stat runs via tokio::fs (blocking pool): a
+    // synchronous is_file() here parked runtime workers on a dead mount —
+    // this resolution runs on every queue GET (the pre-warm hook), so one
+    // player poll during an outage could take the whole server down
+    // (task-5.2 drill, round 2: skip/reload froze both workers here).
+    let reachable = tokio::fs::metadata(&source.abs_path)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+    if !reachable {
         return None;
     }
     Some(source)

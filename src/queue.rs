@@ -329,7 +329,20 @@ async fn ensure_queue(
 /// governs the background reservoir trickle, while this hook moves
 /// imminent-playback transcode work earlier — the same work the on-demand
 /// stream path would do, minus the user-visible latency.
-pub async fn prewarm_head(state: &crate::AppState, user_id: &str) {
+///
+/// The hook is detached: spawned, never awaited by its callers. Its
+/// source-reachability checks run on the blocking pool and can outlive
+/// the request during a library outage — a best-effort warm must never
+/// gate a response, or an outage turns every queue GET/skip into a
+/// gateway timeout (task-5.2 drill, round 2).
+pub fn prewarm_head(state: crate::AppState, user_id: &str) {
+    let user_id = user_id.to_string();
+    tokio::spawn(async move {
+        prewarm_head_inner(&state, &user_id).await;
+    });
+}
+
+async fn prewarm_head_inner(state: &crate::AppState, user_id: &str) {
     let items = match repo::get_queue(&state.pool, user_id).await {
         Ok(items) => items,
         Err(e) => {
@@ -372,7 +385,7 @@ pub async fn get_queue_handler(
     }
     // Decision 4 fast lane: cold start (or promotion) may have changed
     // the head — pre-warm the upcoming #1/#2 (no-ops otherwise).
-    prewarm_head(&state, &user.0.id).await;
+    prewarm_head(state.clone(), &user.0.id);
     let items = match repo::get_queue(&state.pool, &user.0.id).await {
         Ok(items) => items,
         Err(e) => {
@@ -433,7 +446,7 @@ pub async fn advance_handler(
         Ok(now_playing) => {
             // Decision 4 fast lane: promotion + tail refill shifted the
             // head — pre-warm the new upcoming #1/#2.
-            prewarm_head(&state, &user.0.id).await;
+            prewarm_head(state.clone(), &user.0.id);
             no_store(
                 Json(serde_json::json!({
                     "ok": true,
