@@ -445,5 +445,34 @@ fast, reliable signal:
   (no spam under skip storms); walk-end `record_root_health` still owns
   persistence, timestamps, and recovery.
 
-`cargo test` 223/0. Re-verification pending: push → redeploy → tunnel
-down → first skip/queue-poll marks → next skip lands on a cached track.
+`cargo test` 223/0. Re-verification on the redeployed image (`c13e5402`):
+cut → **marking fired from the prewarm signal at 14:59:02** (`Unknown →
+Degraded, reason=prewarm source unreachable`, seconds after the cut —
+the designed fast trigger), the player's in-flight stream + prefetch
+requests drained as retryable 503s (14:59:02–08), containment perfect
+throughout (healthz 1.3–1.8 ms, workers idle, 0 restarts), no hangs.
+
+### Finding (follow-up candidate, out of this change's scope): degraded-empty dead end
+
+After the flip the user's queue went **empty and the UI dead-ended**:
+nothing playing, Skip disabled, "advance or skip the current track to
+draw more picks" with no track to advance, and "the catalog may need
+more tracks" while 1147 tracks were indexed. Mechanism: degraded
+planning restricts candidates to the playable-now (cached) set — 66
+artifacts, taste-concentrated (fill warms frequent artists first); the
+strategy's tight exclusion windows (`recent_repeat_picks=10`, artist
+cooldowns 3/max 1 and 8/max 2), fed by the drill's skip storm, excluded
+the entire restricted set → 0 picks → the *designed* explicit
+degraded-empty state ("an empty cached set yields the explicit degraded
+state instead of retry loops", degraded-mode-caching task 5.1). It
+self-heals on recovery: Ok transition → unrestricted planning → refill
+on the next queue GET.
+
+Follow-up candidates for the degraded-mode-caching change (not
+docker-deployment): (1) relax the exclusion windows while degraded when
+the restricted set is exhausted — playability beats variety during an
+outage; (2) an actionable UI state for degraded-empty (the current
+dead-end messaging is misleading); (3) the recorded surface split —
+CLI root line / readyz say "readable" during cache-served outages
+(CIFS attribute cache keeps `read_dir` succeeding) while the server's
+state machine says Degraded.
