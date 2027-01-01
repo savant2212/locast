@@ -985,17 +985,52 @@ async function enterOfflineMode(opts: { advance?: boolean } = {}): Promise<void>
       : "Offline — no cached tracks available.",
   );
   bodyEvent("locast:cache-changed");
+  startRecoveryProbe();
 }
 
 /// Leave offline mode (reconnect): sync pending feedback, then resume
 /// the server queue. htmx swaps re-enable via the `isOffline()` guard.
 async function exitOfflineMode(): Promise<void> {
   if (!offlineMode) return;
+  stopRecoveryProbe();
   offlineMode = false;
   offlineQueue = [];
   document.body.dispatchEvent(new Event("locast:online"));
   await flushPendingFeedback();
   await refresh();
+}
+
+/// Recovery probe (resilient-offline-fallback): offline entry can now
+/// happen while the device network is up (server-side outage), where
+/// the browser's `online` event never fires. A bounded poll (one queue
+/// fetch per interval while offline) detects server recovery and exits
+/// via the same reconnect path; the `online` listener stays for the
+/// faster device-network recovery. A non-5xx answer — including 401 —
+/// counts as recovered: exitOfflineMode's refresh routes a dead
+/// session to the auth flow.
+const RECOVERY_PROBE_INTERVAL_MS = 30_000;
+let recoveryTimer: ReturnType<typeof setInterval> | undefined;
+
+export async function recheckServerRecovery(): Promise<void> {
+  if (!offlineMode) return;
+  try {
+    const res = await fetch("/api/me/queue");
+    if (res.status < 500) await exitOfflineMode();
+  } catch {
+    /* still down: stay offline */
+  }
+}
+
+function startRecoveryProbe(): void {
+  if (recoveryTimer !== undefined) return;
+  recoveryTimer = setInterval(() => void recheckServerRecovery(), RECOVERY_PROBE_INTERVAL_MS);
+}
+
+function stopRecoveryProbe(): void {
+  if (recoveryTimer !== undefined) {
+    clearInterval(recoveryTimer);
+    recoveryTimer = undefined;
+  }
 }
 
 /// Continue offline playback: the head is the next cached pick (the

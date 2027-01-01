@@ -5,8 +5,9 @@
 // data-URL tag makes every import a distinct module) over reset stubs.
 // Covers: unhealthy server -> cached-queue fallback, healthy server ->
 // normal skip path (false-positive guard), 401 -> auth flow, advance
-// failure -> fallback, and the per-device toggle (disabled -> classic
-// halt, persisted across instances; cache/prefetch unaffected).
+// failure -> fallback, the per-device toggle (disabled -> classic
+// halt, persisted across instances; cache/prefetch unaffected), and
+// server-side-outage recovery (recovery probe + feedback flush).
 // Run: `npm test`.
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
@@ -73,6 +74,13 @@ globalThis.window = {
   addEventListener: () => {},
   setTimeout: (fn, ms) => setTimeout(fn, ms),
   clearTimeout: (id) => clearTimeout(id),
+};
+// The recovery probe's interval must not keep the test process alive.
+const realSetInterval = globalThis.setInterval;
+globalThis.setInterval = (fn, ms, ...args) => {
+  const t = realSetInterval(fn, ms, ...args);
+  t.unref?.();
+  return t;
 };
 Object.defineProperty(globalThis, "navigator", {
   value: { onLine: true },
@@ -208,6 +216,10 @@ async function seedUser(userId, tracks) {
 async function listFor(userId) {
   await cache.initCache(userId);
   return cache.listCached();
+}
+async function listPendingFor(userId) {
+  await cache.initCache(userId);
+  return cache.listPendingEvents();
 }
 
 function resetCase() {
@@ -413,6 +425,42 @@ resetCase();
     await mod.offlineFallbackEnabled(),
     true,
     "toggle round-trips back to default-on",
+  );
+}
+
+// 8. Server-side outage recovery: offline entry with the device
+//    network up (the `online` event never fires), then the server
+//    recovers — recheckServerRecovery exits offline mode via the
+//    existing reconnect path and flushes the mirrored feedback.
+resetCase();
+await seedUser("u8", ["c1"]);
+{
+  const mod = await freshPlayer();
+  await mod.init({ userId: "u8" });
+  await waitFor(() => el("audio").src.includes("/api/stream/t1"), "head track loads");
+  mode.queueStatus = 503;
+  mode.feedbackStatus = 503;
+  mode.streamStatus = 503;
+  el("audio")._fire("error");
+  await waitFor(() => el("audio").src.startsWith("blob:"), "fallback engaged");
+  // Feedback while offline: mirrored as pending, sync deferred.
+  el("btn-like")._fire("click");
+  await waitForAsync(
+    async () => (await listPendingFor("u8")).length >= 1,
+    "offline like mirrored as pending",
+  );
+  // The server recovers (the device network never went down).
+  mode.queueStatus = 200;
+  mode.feedbackStatus = 200;
+  await mod.recheckServerRecovery();
+  await waitFor(() => bodyEvents.includes("locast:online"), "recovery exits offline mode");
+  await waitForAsync(
+    async () => (await listPendingFor("u8")).length === 0,
+    "pending feedback synced on recovery",
+  );
+  assert.ok(
+    feedbackPosts.some((e) => e.type === "like" && e.trackId === "c1"),
+    "the offline like was POSTed during the flush",
   );
 }
 

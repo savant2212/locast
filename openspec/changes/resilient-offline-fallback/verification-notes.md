@@ -62,6 +62,27 @@ Suite repeated 3× in isolation — no flakiness. Wired into `npm test`.
 - `cargo test`: **228 passed, 0 failed, 1 ignored** — baseline unchanged
   (no server-side changes; confirmation run per task 3.1).
 
+## Post-implementation fix — recovery probe (found in pre-drill review)
+
+The exit path was only the browser's `online` event (device-network
+recovery). The new probe-based entry can engage while the device network
+is up (server-side outage — the drill's own scenario), where `online`
+never fires: the PWA would sit on the cached queue after server recovery
+until a page reload, and the mirrored feedback would not sync. Fixed per
+design decision 4 (revised): a bounded recovery probe — one `/api/me/queue`
+fetch per 30 s while offline — exits via the existing `exitOfflineMode`
+(flush + refresh) on any non-5xx answer; the `online` listener stays for
+faster device-network recovery. `enterOfflineMode` starts the probe,
+`exitOfflineMode` stops it.
+
+Test case 8 covers it: offline entry with the device network up → offline
+like mirrored as pending → server recovers → `recheckServerRecovery`
+exits (`locast:online`), pending flushes (POSTed), queue empty after.
+Test stub unrefs the interval so it cannot keep the process alive.
+
+Gates re-run after the fix: `npm test` 4/4 suites (suite now 8 cases),
+no Rust changes (cargo baseline unaffected).
+
 ## 3.2 — Server drill (pending)
 
 Planned: stop the locast container → toggle on: the PWA continues from the
