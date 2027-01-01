@@ -339,3 +339,71 @@ screencaps / engine stalls on this OEM (several times tonight; resolved
 by restart or by waiting); uiautomator semantics only expose the tree
 while the UI renders. Control-row tap coordinates shift when the
 reason-chip row appears — taps must be re-aimed after layout changes.
+
+## 3.2 — Foreground media service / MediaSession / Auto (2027-01-02)
+
+Implementation:
+
+- `audio_service` 0.18.19 + `audio_session` 0.2.4. `LocastAudioHandler`
+  extends `BaseAudioHandler` and doubles as the engine's `AudioBackend`
+  (the engine never learns the difference): transport commands map onto
+  queue semantics — system "next" is the app's skip (feedback event),
+  "previous" is the D4 rule, `stop()` serves both roles behind a
+  re-entrancy guard because `PlayerEngine.stopPlayback` echoes into it.
+- `AudioService.init` before `runApp`; `MainActivity : AudioServiceActivity`;
+  manifest: `AudioService` (foregroundServiceType=mediaPlayback) +
+  `MediaButtonReceiver` + WAKE_LOCK / FOREGROUND_SERVICE /
+  FOREGROUND_SERVICE_MEDIA_PLAYBACK / POST_NOTIFICATIONS. The
+  notification permission (API 33+ runtime) is requested at startup
+  best-effort: playback never depends on it, only the notification's
+  visibility does.
+- Focus: audio_session configured (usage=media, willPauseWhenDucked
+  false); interruptions normalized into `DuckPausePolicy` — pure logic,
+  unit-tested: duck begins/ends idempotently; pause-loss pauses only a
+  playing transport and resumes only *our* pause; unknown losses leave
+  the platform's state alone; `reset()` so a stopped transport is never
+  resurrected. becomingNoisy pauses.
+- MediaSession sync: metadata via CAA artwork exactly mirroring
+  ts/player.ts `coverArtwork` (`{caaId}-500.jpg` / `front-500.jpg`);
+  `playbackState` carries `playing`, `updatePosition`,
+  `bufferedPosition` and prev/play-pause/next controls, refreshed on
+  every engine tick (positionStream → notifyListeners → sync), so the
+  notification progress tracks playback. just_audio `ProcessingState`
+  mapped onto the platform's `AudioProcessingState`.
+
+Gates:
+
+- `flutter analyze`: no issues; `flutter test`: **54/54** (45 from 3.1
+  plus 9 new: DuckPausePolicy duck/pause/unknown/double-begin/reset
+  semantics, coverArtUri caaId-vs-front-vs-none).
+- Device drill (A142 against the VPS):
+  - Foreground service up: `startForegroundCount=1`; transport
+    notification present (channel `so.savant.locast.playback`,
+    `category=transport`, 3 actions).
+  - **Screen-off survival** (the regression this task fixes): position
+    0:24 before a 75s screen lock → 1:55 after unlock, same track, same
+    process — playback ran through the lock. (The pre-3.2 build stopped
+    at screen-off; user-witnessed.)
+  - Transport via injected media keys (the same MediaSession path Auto
+    and headset/steering-wheel keys use): PLAY_PAUSE → session
+    `PAUSED(2)`, native `AudioTrack: pause`, UI position frozen (2:38
+    across 4s); NEXT → head skipped to Stone Sour "Come What (ever)
+    May" with reason chips and session metadata updated to it;
+    PREVIOUS past the 10s mark → D4 detour to Tool "Part Of Me"
+    (previous history item), metadata updated again. Session tracked
+    position/buffer while playing.
+  - MediaSession registered (`media-session/107`) with metadata
+    (title/artist/album), `usage=USAGE_MEDIA` attrs, media-button
+    receiver bound.
+- Navigation-voice duck/resume and the Android Auto head unit could not
+  be drilled on the available hardware: no navigation app to interrupt
+  with, no head unit. Recorded limitation — the duck/pause decision
+  logic is unit-tested, the focus session is configured and confirmed
+  (`usage=USAGE_MEDIA`), and the Auto-facing surface (MediaSession
+  metadata + transport actions + media-button routing) is the same one
+  drilled via injected keys above.
+
+Device-2 quirks (recorded, not blocking): `input keyevent 128`
+(KEYCODE_MEDIA_PAUSE) is not routed by this OEM's injection (126
+PLAY_PAUSE and 87/88 next/previous are); uiautomator dumps can come
+back empty for a few seconds right after unlock.

@@ -7,8 +7,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:just_audio/just_audio.dart';
-
 import '../config/endpoint.dart';
 import '../net/locast_client.dart';
 import '../net/session_store.dart';
@@ -72,74 +70,6 @@ class LocastQueueApi implements QueueApi {
   String streamUrl(String trackId, int qualityKbps) => streamUri(
           client.endpoint, trackId, qualityKbps)
       .toString();
-}
-
-class JustAudioBackend implements AudioBackend {
-  /// The stream surface is session-scoped: the PWA's `<audio>` element
-  /// carries the browser cookie automatically, the native player must
-  /// attach it explicitly (just_audio forwards request headers; on
-  /// Android with the proxy off they go straight through ExoPlayer).
-  final String? Function()? sessionCookieHeader;
-  final AudioPlayer _player = AudioPlayer(
-    useProxyForRequestHeaders: false,
-    userAgent: 'locast-android/1.0',
-  );
-  final List<StreamSubscription<dynamic>> _subs = [];
-
-  void Function()? _onEnded;
-  void Function()? _onStateChanged;
-
-  JustAudioBackend({this.sessionCookieHeader}) {
-    _subs.add(_player.processingStateStream.listen((state) {
-      if (state == ProcessingState.completed) _onEnded?.call();
-    }));
-    _subs.add(_player.positionStream.listen((_) => _onStateChanged?.call()));
-  }
-
-  @override
-  set onEnded(void Function() handler) => _onEnded = handler;
-
-  @override
-  set onStateChanged(void Function() handler) => _onStateChanged = handler;
-
-  @override
-  Future<void> playUrl(String url) async {
-    final cookie = sessionCookieHeader?.call();
-    await _player.setUrl(
-      url,
-      headers: cookie == null ? null : {'Cookie': cookie},
-    );
-    await _player.play();
-  }
-
-  @override
-  Future<void> pause() => _player.pause();
-
-  @override
-  Future<void> resume() => _player.play();
-
-  @override
-  Future<void> seekTo(int positionMs) =>
-      _player.seek(Duration(milliseconds: positionMs));
-
-  @override
-  Future<void> stop() => _player.stop();
-
-  @override
-  int get positionMs => _player.position.inMilliseconds;
-
-  @override
-  int? get durationMs => _player.duration?.inMilliseconds;
-
-  @override
-  bool get playing => _player.playing;
-
-  void dispose() {
-    for (final sub in _subs) {
-      sub.cancel();
-    }
-    _player.dispose();
-  }
 }
 
 /// Range-fetches the head of the stream the player is about to request

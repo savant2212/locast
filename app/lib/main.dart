@@ -1,8 +1,11 @@
-// locast android client shell. Task 1.2 scope: server-endpoint
-// configuration + reachability (android-app spec "Client is configured
-// with a server endpoint"). Auth and playback UI land in later tasks.
+// locast android client shell: endpoint configuration, passkey auth and
+// the playback surface (android-app tasks 1.x–3.x). The audio handler is
+// initialised before runApp so the foreground media service (3.2) owns
+// notification/lock-screen/Android Auto transport from the first frame.
 
+import 'package:audio_service/audio_service.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'src/auth/auth_service.dart';
@@ -10,18 +13,42 @@ import 'src/auth/passkey_provider.dart';
 import 'src/config/endpoint.dart';
 import 'src/net/locast_client.dart';
 import 'src/net/session_store.dart';
+import 'src/playback/audio_handler.dart';
 import 'src/playback/engine.dart';
 import 'src/playback/feedback.dart';
 import 'src/playback/history.dart';
 import 'src/playback/live.dart';
 import 'src/ui/auth_screen.dart';
 
-void main() {
-  runApp(const LocastApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final prefs = await SharedPreferences.getInstance();
+  // The stream surface is session-scoped: the native player attaches the
+  // cookie explicitly (just_audio request headers; the PWA's <audio>
+  // element carries the browser cookie automatically).
+  final handler = await AudioService.init(
+    builder: () => LocastAudioHandler(sessionCookieHeader: () {
+      final endpoint = EndpointStore(prefs).load();
+      if (endpoint == null) return null;
+      final session =
+          SessionStore(SharedPreferencesStore(prefs)).sessionFor(endpoint);
+      return session == null
+          ? null
+          : '${SessionStore.cookieName}=$session';
+    }),
+    config: const AudioServiceConfig(
+      androidNotificationChannelId: 'so.savant.locast.playback',
+      androidNotificationChannelName: 'Playback',
+      androidStopForegroundOnPause: false,
+    ),
+  );
+  runApp(LocastApp(handler: handler));
 }
 
 class LocastApp extends StatelessWidget {
-  const LocastApp({super.key});
+  final LocastAudioHandler handler;
+
+  const LocastApp({super.key, required this.handler});
 
   @override
   Widget build(BuildContext context) {
@@ -31,13 +58,15 @@ class LocastApp extends StatelessWidget {
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal),
         useMaterial3: true,
       ),
-      home: const AppRoot(),
+      home: AppRoot(handler: handler),
     );
   }
 }
 
 class AppRoot extends StatefulWidget {
-  const AppRoot({super.key});
+  final LocastAudioHandler handler;
+
+  const AppRoot({super.key, required this.handler});
 
   @override
   State<AppRoot> createState() => _AppRootState();
@@ -143,6 +172,7 @@ class _AppRootState extends State<AppRoot> {
     return HomeScreen(
       endpoint: endpoint,
       user: user,
+      handler: widget.handler,
       onChangeServer: () {
         Navigator.of(context).push(MaterialPageRoute<void>(
           builder: (_) => EndpointSetupScreen(
@@ -276,6 +306,7 @@ String fmtMs(int ms) {
 class HomeScreen extends StatefulWidget {
   final Endpoint endpoint;
   final SessionUser user;
+  final LocastAudioHandler handler;
   final VoidCallback onChangeServer;
   final VoidCallback onSignedOut;
 
@@ -283,6 +314,7 @@ class HomeScreen extends StatefulWidget {
     super.key,
     required this.endpoint,
     required this.user,
+    required this.handler,
     required this.onChangeServer,
     required this.onSignedOut,
   });
@@ -293,7 +325,6 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   PlayerEngine? _engine;
-  JustAudioBackend? _backend;
   StreamProber? _prober;
   LocastClient? _client;
 
@@ -309,33 +340,30 @@ class _HomeScreenState extends State<HomeScreen> {
     final kv = SharedPreferencesStore(prefs);
     final store = SessionStore(kv);
     final client = LocastClient(widget.endpoint, store);
-    final backend = JustAudioBackend(sessionCookieHeader: () {
-      final session = store.sessionFor(widget.endpoint);
-      return session == null
-          ? null
-          : '${SessionStore.cookieName}=$session';
-    });
     final prober = StreamProber(widget.endpoint, store, kv);
     final engine = PlayerEngine(
       api: LocastQueueApi(client),
-      audio: backend,
+      audio: widget.handler,
       pending: PendingFeedbackStore(kv),
       history: PlayHistory.load(kv),
       prober: prober,
     );
+    widget.handler.attach(engine);
     setState(() {
       _engine = engine;
-      _backend = backend;
       _prober = prober;
       _client = client;
     });
+    // API 33+ hides the foreground service's notification without the
+    // runtime permission; playback itself does not depend on it.
+    final notification = await Permission.notification.request();
+    debugPrint('playback: notification permission $notification');
     await _guard(() => engine.refresh());
   }
 
   @override
   void dispose() {
     _engine?.dispose();
-    _backend?.dispose();
     _prober?.dispose();
     _client?.dispose();
     super.dispose();
