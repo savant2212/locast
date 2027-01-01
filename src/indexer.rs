@@ -1012,7 +1012,16 @@ pub fn spawn_rescan_scheduler(
                         break;
                     }
                     let now = dir_snapshot(&root.path).await;
-                    if now != prev {
+                    // A degraded root rescans even when the listing is
+                    // unchanged (task-5.2 drill round 4b): recovery must
+                    // not depend on content changing. A static library
+                    // behind a cache-served identical snapshot never diffs,
+                    // and the root then stayed Degraded until the hourly
+                    // scheduled rescan — queue planning restricted the
+                    // whole time. While Degraded, each poll tick forces a
+                    // scan: clean → Ok (recovery); still failing → stays
+                    // Degraded and retries next tick.
+                    if now != prev || root_health(&root.path).state == RootHealth::Degraded {
                         prev = now;
                         let report = scan_root(&pool, &root).await;
                         if let Some(f) = &fill {
@@ -1795,6 +1804,55 @@ mod tests {
         .is_ok();
         shutdown.store(true, Ordering::Relaxed);
         assert!(found, "watcher/poll rescans should pick up added files");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Recovery must not depend on content changing (task-5.2 drill
+    /// round 4b): a Degraded root rescans on the poll tick even when the
+    /// snapshot is unchanged; the clean scan clears the state. Without
+    /// the forced rescan, a static library behind a cache-served identical
+    /// listing never diffs and the root stays Degraded until the hourly
+    /// scheduled rescan.
+    #[tokio::test]
+    async fn degraded_root_rescans_without_snapshot_change() {
+        let dir = std::env::temp_dir().join(format!("locast-recover-{}", Uuid::new_v4()));
+        let poll = dir.join("p");
+        fs::create_dir_all(&poll).unwrap();
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let roots = vec![RootConfig {
+            path: poll.clone(),
+            kind: crate::config::RootKind::Nas,
+            watcher: WatcherMode::Poll,
+            poll_interval_secs: 1,
+        }];
+        crate::indexer::set_health_for_test(&poll, crate::indexer::RootHealth::Degraded);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        spawn_rescan_scheduler(
+            pool.clone(),
+            roots,
+            3600,
+            shutdown.clone(),
+            crate::config::EnrichmentConfig::default(),
+            None,
+        );
+        let recovered = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                if crate::indexer::root_health(&poll).state == crate::indexer::RootHealth::Ok {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .is_ok();
+        shutdown.store(true, Ordering::Relaxed);
+        assert!(
+            recovered,
+            "a degraded root must rescan without a snapshot change"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
