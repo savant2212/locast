@@ -207,9 +207,22 @@ tokio::process ffmpeg (separate process), direct serve → tokio::fs,
 health/reachability checks already spawn_blocking.
 
 Verification: `cargo test` 222 passed / 0 failed / 1 ignored; bin build
-warnings 6 (baseline 7 — none new). Deployment acceptance check (pending
-at commit time): after redeploy, the UI and auth endpoints must stay
-responsive WHILE the first scan runs against the mounted share.
+warnings 6 (baseline 7 — none new). Deployment acceptance check **PASSED**
+after redeploy (commit f0b268c, CI run 53140449143 success 2m36s, image
+digest sha256:fd65b9d8…): while the startup scan runs against the mounted
+share — /healthz 200 in 1.9 ms, /readyz 200, / 200 from the VPS loopback;
+externally https://locast.savant.so/ 200 (4706 B shell), login page 200,
+API auth wall 401. `ps -L` shows the tokio workers S (do_epoll_wait /
+futex) with the D-state CIFS waits (`wait_for_response`) now on
+blocking-pool threads — the exact inversion of the pre-fix failure.
+Catalog continuity across the container replace: previously indexed
+sources preserved (warm set grew 2 → 5 tracks across the restart;
+unchanged files skip re-probe).
+
+Follow-on finding (not this change): the mount path itself is slow —
+~50 s/track indexing pace at best, fill ~0 artifacts warmed in minutes.
+Pending a bulk-read throughput measurement (`dd` over the mount) to decide
+path-fix vs sync-strategy before judging listen quality.
 
 Follow-up notes (deliberately not in this change): `sampled_fingerprint`
 reads the whole file but hashes only head + last 1 MiB — a seek-based read
