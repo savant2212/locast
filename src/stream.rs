@@ -1350,7 +1350,16 @@ async fn serve(
     // Miss: only a reachable source can produce an artifact. An unreachable
     // source is transient (library root offline) → retryable 503, never 404:
     // the track is known to the system, the source is just absent right now.
-    if !source.abs_path.is_file() {
+    // The reachability stat runs via tokio::fs (blocking pool): a synchronous
+    // stat on a worker parks it in an uninterruptible mount wait and takes the
+    // whole request path down during an outage — the exact scenario this 503
+    // exists for. (Found by the task-5.2 outage drill on the VPS: the player's
+    // next-track request stalled both workers on the dead mount.)
+    let reachable = tokio::fs::metadata(&source.abs_path)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+    if !reachable {
         return Err(StreamError::Unavailable(format!(
             "source unreachable for track {track_id}: {}",
             source.abs_path.display()
