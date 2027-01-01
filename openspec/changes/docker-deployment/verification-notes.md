@@ -364,3 +364,28 @@ impossible — Docker's bind preflight stats the source path and a dead
 CIFS mountpoint answers "Host is down" → "source path does not exist".
 Recovery paths: CIFS soft-timeout clears the park (~6–8 min), or the
 tunnel comes back and the parked waits complete.
+
+### Drill round 3 (round-2 fix image `bed6af09`): containment held, latency did not
+
+Tunnel off again on the redeployed image. This time the server held:
+healthz 1.4–2 ms throughout, workers idle (`do_epoll_wait`), restarts 0,
+passkey login + UI session live, skip responded. All D-state I/O stayed
+isolated on the blocking pool + spawned processes (peak: 18 parked
+threads; a fill `ffmpeg` and a stray diagnostic `find` absorbed the
+mount waits; load 10.4 = blocked-I/O count, not CPU pressure).
+
+**Residual confirmed**: skipping to an unwarmed track left the player
+"stuck" — the serve request's reachability stat (now async, but
+unbounded) parked on the CIFS reconnect wait until the soft timeout
+(minutes) before the 503 fired. Containment without a latency bound is
+indistinguishable from a hang to the player.
+
+**Fix (`3af7584`)**: `REACHABILITY_STAT_TIMEOUT` (5 s) bounds both
+reachability stats — serve-path miss check and `resolve_source` (the
+bound also stops the pool accumulating one parked stat per queue poll).
+Timeout/error → unreachable → the same retryable 503, in seconds.
+`cargo test` 222/0, baseline unchanged.
+
+**Still open for 5.2**: degraded marking (the outage scan was still
+crawling through CIFS timeouts at round's end), the fast-fail playback
+re-test on the redeployed image, and the tunnel-on recovery check.
