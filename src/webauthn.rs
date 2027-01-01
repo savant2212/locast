@@ -155,6 +155,14 @@ impl WebauthnContext {
         for extra in origins.iter().skip(1) {
             builder = builder.append_allowed_origin(extra);
         }
+        // Native app facet origins (android-app design D12): companion
+        // native apps carry OS-specific clientDataJSON origins
+        // (`android:apk-key-hash:<hash>`), not web origins.
+        for native in &wa.native_origins {
+            let url = Url::parse(native)
+                .map_err(|e| anyhow::anyhow!("webauthn native origin '{native}': {e}"))?;
+            builder = builder.append_allowed_origin(&url);
+        }
         Ok(WebauthnContext {
             webauthn: Arc::new(builder.build()?),
             ceremonies: Arc::new(CeremonyStore::new()),
@@ -854,6 +862,62 @@ mod tests {
     }
 
     // ------------------------------------------------------------- tests
+
+    #[tokio::test]
+    async fn native_facet_origin_accepted_when_configured() {
+        // Android Credential Manager stamps clientDataJSON.origin as
+        // `android:apk-key-hash:<base64url(signing-cert SHA-256)>` — never
+        // a web origin (W3C WebAuthn L3 §13.4.9 companion-native pattern;
+        // android-app design D12). A configured facet origin is accepted;
+        // without the config the same credential fails origin validation.
+        const FACET: &str =
+            "android:apk-key-hash:xDBtgkbZNoRja6W0HAEXfZ3x4AKEo-gssOXY7zaupb8";
+
+        async fn enroll_with_facet(
+            c: &Ctx,
+            login: &str,
+        ) -> (StatusCode, serde_json::Value, Option<String>) {
+            let user_id = crate::auth::create_user(&c.pool, login, "user").await.unwrap();
+            let (token, _) =
+                crate::auth::issue_enrollment_token(&c.pool, &user_id).await.unwrap();
+            let (status, value, _) = post_json(
+                &c.app,
+                "/api/auth/webauthn/register/options",
+                json!({ "token": token }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "options: {value}");
+            let ceremony_id = value["ceremonyId"].as_str().unwrap().to_string();
+            let challenge = challenge_from_options(&value);
+            let key = test_signing_key();
+            let (_cred_id, credential) = crate::testkit::registration_fixture_with_origin(
+                &challenge, &key, FACET,
+            );
+            post_json(
+                &c.app,
+                "/api/auth/webauthn/register/verify",
+                json!({ "ceremonyId": ceremony_id, "credential": credential }),
+            )
+            .await
+        }
+
+        // Pre-fix behavior: the facet origin is rejected.
+        let plain = ctx().await;
+        let (status, value, cookie) = enroll_with_facet(&plain, "lee").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"], json!("registration failed"));
+        assert!(cookie.is_none());
+
+        // With the facet origin configured: the ceremony completes and ends
+        // in a session (same trust statement as hosting the DAL file).
+        let configured = crate::testkit::ctx_custom(|config| {
+            config.webauthn.as_mut().unwrap().native_origins = vec![FACET.into()];
+        })
+        .await;
+        let (status, value, cookie) = enroll_with_facet(&configured, "lee").await;
+        assert_eq!(status, StatusCode::OK, "enroll with facet origin: {value}");
+        assert!(cookie.is_some(), "enrollment ends in a session");
+    }
 
     #[tokio::test]
     async fn enrollment_ceremony_stores_credential_single_use_token_session() {

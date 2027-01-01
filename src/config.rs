@@ -170,6 +170,16 @@ impl Default for EnrichmentConfig {
 pub struct WebauthnConfig {
     pub rp_id: String,
     pub origins: Vec<String>,
+    /// Native app facet origins accepted alongside the web origins
+    /// (W3C WebAuthn L3 §13.4.9 companion-native pattern). Android
+    /// Credential Manager stamps `clientDataJSON.origin` as
+    /// `android:apk-key-hash:<base64url(signing-cert SHA-256)>` — never
+    /// an https origin — so a companion native app's facet origin must
+    /// be allowed explicitly. Accepting your own app's facet hash is
+    /// the same trust statement as hosting its Digital Asset Links
+    /// file (android-app design D12).
+    #[serde(default)]
+    pub native_origins: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1219,6 +1229,7 @@ default_level = 192
             poll_interval_secs: 300,
         });
         cfg.webauthn = Some(WebauthnConfig {
+            native_origins: Vec::new(),
             rp_id: "radio.example.com".to_string(),
             origins: vec!["https://radio.example.com".to_string()],
         });
@@ -1240,6 +1251,7 @@ default_level = 192
         });
         // https: fine.
         cfg.webauthn = Some(WebauthnConfig {
+            native_origins: Vec::new(),
             rp_id: "radio.example.com".into(),
             origins: vec!["https://radio.example.com".into()],
         });
@@ -1251,6 +1263,7 @@ default_level = 192
             "http://[::1]:18098",
         ] {
             cfg.webauthn = Some(WebauthnConfig {
+                native_origins: Vec::new(),
                 rp_id: "localhost".into(),
                 origins: vec![origin.into()],
             });
@@ -1258,6 +1271,7 @@ default_level = 192
         }
         // Non-loopback http: rejected.
         cfg.webauthn = Some(WebauthnConfig {
+            native_origins: Vec::new(),
             rp_id: "radio.example.com".into(),
             origins: vec!["http://radio.example.com".into()],
         });
@@ -1265,6 +1279,7 @@ default_level = 192
         assert!(err.to_string().contains("https origin"));
         // Lookalike hostnames are not loopback.
         cfg.webauthn = Some(WebauthnConfig {
+            native_origins: Vec::new(),
             rp_id: "localhost.example.com".into(),
             origins: vec!["http://localhost.example.com:18098".into()],
         });
@@ -1289,6 +1304,7 @@ default_level = 192
             poll_interval_secs: 300,
         });
         bad.webauthn = Some(WebauthnConfig {
+            native_origins: Vec::new(),
             rp_id: "radio.example.com".to_string(),
             origins: vec!["https://radio.example.com".to_string()],
         });
@@ -1325,6 +1341,7 @@ default_level = 192
             poll_interval_secs: 300,
         });
         cfg.webauthn = Some(WebauthnConfig {
+            native_origins: Vec::new(),
             rp_id: "radio.example.com".to_string(),
             origins: vec!["https://radio.example.com".to_string()],
         });
@@ -1346,6 +1363,7 @@ default_level = 192
             poll_interval_secs: 300,
         });
         cfg.webauthn = Some(WebauthnConfig {
+            native_origins: Vec::new(),
             rp_id: "radio.example.com".to_string(),
             origins: vec!["https://radio.example.com".to_string()],
         });
@@ -1395,6 +1413,7 @@ default_level = 192
             poll_interval_secs: 300,
         });
         cfg.webauthn = Some(WebauthnConfig {
+            native_origins: Vec::new(),
             rp_id: "radio.example.com".to_string(),
             origins: vec!["https://radio.example.com".to_string()],
         });

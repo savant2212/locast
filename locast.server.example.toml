@@ -24,6 +24,12 @@ poll_interval_secs = 300
 # README TLS section).
 rp_id = "radio.example.com"
 origins = ["https://radio.example.com"]
+# Optional: native app facet origins for companion Android/iOS clients.
+# Android Credential Manager stamps clientDataJSON.origin as
+# android:apk-key-hash:<base64url(signing-cert SHA-256)> — accepting your
+# own app's facet hash is the same trust statement as hosting its
+# Digital Asset Links file (W3C WebAuthn L3 §13.4.9; android-app D12).
+# native_origins = ["android:apk-key-hash:<hash-of-your-signing-cert>"]
 
 [session]
 cookie_secure = true

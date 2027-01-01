@@ -45,10 +45,14 @@ pub fn test_signing_key() -> SigningKey {
 }
 
 pub fn client_data(type_: &str, challenge: &[u8]) -> String {
+    client_data_with_origin(type_, challenge, ORIGIN)
+}
+
+pub fn client_data_with_origin(type_: &str, challenge: &[u8], origin: &str) -> String {
     json!({
         "type": type_,
         "challenge": BASE64URL_NOPAD.encode(challenge),
-        "origin": ORIGIN,
+        "origin": origin,
         "crossOrigin": false,
     })
     .to_string()
@@ -69,6 +73,14 @@ pub fn cose_key_cbor(x: &[u8], y: &[u8]) -> Vec<u8> {
 pub fn registration_fixture(
     challenge: &[u8],
     key: &SigningKey,
+) -> (Vec<u8>, serde_json::Value) {
+    registration_fixture_with_origin(challenge, key, ORIGIN)
+}
+
+pub fn registration_fixture_with_origin(
+    challenge: &[u8],
+    key: &SigningKey,
+    origin: &str,
 ) -> (Vec<u8>, serde_json::Value) {
     let encoded = key
         .verifying_key()
@@ -96,7 +108,7 @@ pub fn registration_fixture(
     att_obj.extend_from_slice(&auth_data);
     att_obj.extend_from_slice(&[0x67, b'a', b't', b't', b'S', b't', b'm', b't', 0xA0]);
 
-    let cd = client_data("webauthn.create", challenge);
+    let cd = client_data_with_origin("webauthn.create", challenge, origin);
     let payload = json!({
         "id": BASE64URL_NOPAD.encode(&cred_id),
         "rawId": BASE64URL_NOPAD.encode(&cred_id),
@@ -196,6 +208,7 @@ async fn build(
         .unwrap();
     let mut config = crate::config::Config::default();
     config.webauthn = Some(crate::config::WebauthnConfig {
+        native_origins: Vec::new(),
         rp_id: RP_ID.into(),
         origins: vec![ORIGIN.into()],
     });

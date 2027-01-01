@@ -173,3 +173,18 @@ Gates:
   VPS, awaiting the operator's sudo apply (nginx reload).
 - Also fixed from the same drill: scanner opened the camera during the
   permission dialog (enrollment-qr notes).
+
+## 2.2 drill — DAL fix verified; second failure is the facet origin (2027-01-01)
+
+- DAL binding applied by the operator (nginx conf + reload/restart) and
+  verified externally: `https://locast.savant.so/.well-known/
+  assetlinks.json` → 200 JSON, both relations, package + debug-cert
+  SHA-256.
+- Re-drill: the device ceremony now **completes** (`Registration-
+  ChimeraActivity finished successfully` → `enroll: ceremony completed,
+  verifying`) — the RP ID/DAL fix is proven. Server verification then
+  rejected the credential: "The clients relying party origin does not
+  match our servers information" — native ceremonies stamp
+  `android:apk-key-hash:<hash>`, never a web origin.
+- Fix lives in the companion change `native-passkey-origins` (design
+  D12); this drill completes with its task 2.2 re-drill.

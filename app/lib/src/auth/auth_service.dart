@@ -7,6 +7,8 @@
 // Ceremony mechanics live behind [PasskeyProvider]; the wire contract is
 // the standard webauthn-rs flow (ts/enroll.ts reference).
 
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 
 import '../net/locast_client.dart';
@@ -44,6 +46,23 @@ class AuthService {
       Map<String, dynamic>.from(publicKey),
       rpId,
     ));
+    // Telemetry: the origin the provider stamped into the signed
+    // clientDataJSON. Native flows carry app facet origins
+    // (android:apk-key-hash:<hash>), never web origins (design D12) —
+    // the server must allow the configured facet alongside the web
+    // origin, and this line proves what the device actually sent.
+    final clientData = (payload['response'] as Map?)?['clientDataJSON'];
+    if (clientData is String) {
+      try {
+        final padded = clientData +
+            '=' * ((4 - clientData.length % 4) % 4);
+        final decoded =
+            jsonDecode(utf8.decode(base64Url.decode(padded))) as Map;
+        debugPrint('enroll: clientDataJSON origin: ${decoded['origin']}');
+      } catch (_) {
+        debugPrint('enroll: clientDataJSON not decodable for telemetry');
+      }
+    }
     debugPrint('enroll: ceremony completed, verifying');
     final verified = await client.postJson(
       '/api/auth/webauthn/register/verify',
