@@ -266,7 +266,14 @@ impl FillService {
             pending.insert(track_id.to_string());
             return false;
         }
-        if !source.abs_path.is_file() {
+        // Reachability stat via tokio::fs (blocking pool): a slow mount
+        // must never park a runtime worker — same contract as the indexer
+        // scan path.
+        let reachable = tokio::fs::metadata(&source.abs_path)
+            .await
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if !reachable {
             // Root healthy but the file unreachable right now: the
             // discovery trigger or the restart backlog re-offers the
             // track; fill never stalls the queue on it.

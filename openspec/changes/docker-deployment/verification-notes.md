@@ -170,3 +170,49 @@ handed to the user (sudo password required — not runnable by the agent).
   container healthy, `/healthz` 200 behind TLS.
 - DNS: locast.savant.so has A 194.67.223.64 + AAAA 2a0a:9300:d2::4c —
   both this VPS.
+
+## Scan-starvation bug found during library-mount verification (2027-01-01)
+
+Symptom once the SMB library mount went live: the web interface stopped
+responding entirely (https timeouts; healthz/readyz 000 even from the VPS
+loopback), so the login page — and therefore the passkey prompt — never
+loaded on any device. Container: running, restarts=0, no OOM, listener
+socket LISTEN with connections queueing unaccepted (Recv-Q 2), zero log
+output after "listening".
+
+Root cause (evidence: `ps -L` thread dump — two threads in D state on
+`wait_for_response` + `folio_wait_bit_common`, i.e. uninterruptible CIFS
+waits): the VPS has 2 CPUs → tokio runs 2 workers, and the indexer's
+library I/O ran synchronously ON the runtime — scan_root's readdir walk,
+scan_file's stat + ffprobe (`std::process::Command::output`, a blocking
+subprocess that itself reads over SMB) + whole-file `sampled_fingerprint`
+read, plus `dir_snapshot`'s full tree walk at spawn time AND every 300 s
+poll tick (root is kind=nas, watcher=poll). On a local disk none of this
+was visible; on a 200-460 ms lossy SMB path both workers parked in D-state
+CIFS waits → accept() never called → server dead for the whole scan. This
+violates the degraded-mode contract this project exists for: a slow or
+unavailable library must degrade the LIBRARY, never the HTTP server.
+
+Fix (src/indexer.rs, src/warmset.rs): every blocking library-I/O call moved
+onto tokio's blocking pool via a `run_blocking` (spawn_blocking) helper —
+scan_root directory enumeration, scan_file stat/probe/fingerprint (update
+and insert paths), dir_snapshot (renamed `dir_snapshot_blocking` + async
+wrapper; both poll call sites incl. the spawn-time first snapshot), and
+the warmset fill reachability stat (tokio::fs). Scan semantics preserved
+exactly: same traversal order, same read_dir error → walk_errors handling,
+same fingerprint values (algorithm untouched). The blocking pool defaults
+to 512 threads and scans are SCAN_GUARD-serialized → pool usage stays at
+one task at a time. Fill/stream paths audited safe: fill_warm →
+tokio::process ffmpeg (separate process), direct serve → tokio::fs,
+health/reachability checks already spawn_blocking.
+
+Verification: `cargo test` 222 passed / 0 failed / 1 ignored; bin build
+warnings 6 (baseline 7 — none new). Deployment acceptance check (pending
+at commit time): after redeploy, the UI and auth endpoints must stay
+responsive WHILE the first scan runs against the mounted share.
+
+Follow-up notes (deliberately not in this change): `sampled_fingerprint`
+reads the whole file but hashes only head + last 1 MiB — a seek-based read
+would cut scan bytes ~3.5x on slow mounts with byte-identical fingerprint
+values; stream.rs cache-dir maintenance and the imports spool use std::fs
+on local disk (fast, not a starvation risk).

@@ -115,6 +115,23 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
+/// Run blocking library I/O (directory walks, stats, ffprobe subprocesses,
+/// file reads) on the tokio blocking pool instead of a runtime worker.
+/// Library access on a worker parks it for the whole operation — fine on a
+/// local disk, fatal on a slow or lossy network mount: both workers of a
+/// 2-CPU VPS starved in uninterruptible CIFS waits during a startup scan
+/// and the HTTP server stopped accepting connections entirely
+/// (docker-deployment verification, 2027-01-01). The blocking pool exists
+/// for exactly this; the scan is SCAN_GUARD-serialized, so pool usage
+/// stays at one task at a time.
+async fn run_blocking<T, F>(op: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(op).await.map_err(|e| e.to_string())?
+}
+
 /// Probe a file with ffprobe (JSON). Errors are clear and named; unsupported or
 /// corrupt files surface as `Err` and are skipped by the scanner.
 pub fn probe(path: &Path) -> Result<ProbedAudio, String> {
@@ -404,31 +421,46 @@ pub async fn scan_root(pool: &SqlitePool, root: &RootConfig) -> ScanReport {
     // so unavailability marking is gated on a fully clean walk.
     let mut walk_errors = 0usize;
     while let Some(dir) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
+        // Directory enumeration runs on the blocking pool, never on a
+        // runtime worker: a slow or lossy mount would otherwise park every
+        // worker in an uninterruptible wait and take the whole HTTP server
+        // down with it (real finding: both workers of a 2-CPU VPS starved
+        // by a 200-460 ms SMB walk during docker-deployment verification).
+        // The walk logic is cheap; the mount behind it is not.
+        let dir_label = dir.display().to_string();
+        let listing = run_blocking(move || {
+            let mut dirs = Vec::new();
+            let mut files = Vec::new();
+            let entries = fs::read_dir(&dir).map_err(|e| format!("read_dir {dir_label}: {e}"))?;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let file_type = match entry.file_type() {
+                    Ok(ft) => ft,
+                    Err(_) => continue,
+                };
+                if file_type.is_dir() {
+                    dirs.push(path);
+                } else if file_type.is_file() && is_audio(&path) {
+                    files.push(path);
+                }
+            }
+            Ok((dirs, files))
+        })
+        .await;
+        let (subdirs, audio_files) = match listing {
+            Ok(pair) => pair,
+            // Temporarily unavailable mount / permission issue: log and
+            // leave catalog entries alone (design.md Decision 3;
+            // library-availability-resilience Decision 1: a failed walk
+            // proves nothing about file existence).
             Err(err) => {
-                // Temporarily unavailable mount / permission issue: log and
-                // leave catalog entries alone (design.md Decision 3;
-                // library-availability-resilience Decision 1: a failed walk
-                // proves nothing about file existence).
-                report.errors.push(format!("read_dir {}: {err}", dir.display()));
+                report.errors.push(err);
                 walk_errors += 1;
                 continue;
             }
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let file_type = match entry.file_type() {
-                Ok(ft) => ft,
-                Err(_) => continue,
-            };
-            if file_type.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if !file_type.is_file() || !is_audio(&path) {
-                continue;
-            }
+        stack.extend(subdirs);
+        for path in audio_files {
             let rel = path
                 .strip_prefix(base)
                 .unwrap_or(&path)
@@ -547,7 +579,11 @@ async fn scan_file(
     rel: &str,
     path: &Path,
 ) -> Result<Outcome, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let stat_path = path.to_path_buf();
+    let meta = run_blocking(move || {
+        fs::metadata(&stat_path).map_err(|e| format!("stat {}: {e}", stat_path.display()))
+    })
+    .await?;
     let size = meta.len() as i64;
     let mtime = meta
         .modified()
@@ -626,9 +662,13 @@ async fn scan_file(
             }
             return Ok(Outcome::Unchanged);
         }
-        let mut probed = probe(path)?;
+        // ffprobe and the fingerprint read are blocking (subprocess + whole
+        // file): off the workers, onto the blocking pool.
+        let probe_path = path.to_path_buf();
+        let mut probed = run_blocking(move || probe(&probe_path)).await?;
         fill_derived(&mut probed, rel, path);
-        let fingerprint = sampled_fingerprint(path)?;
+        let fp_path = path.to_path_buf();
+        let fingerprint = run_blocking(move || sampled_fingerprint(&fp_path)).await?;
         sqlx::query(
             "UPDATE file_sources SET size_bytes = ?, mtime = ?, fingerprint = ?, duration_ms = ?, \
              format = ?, encoding = ?, bitrate = ?, unavailable_at = NULL WHERE id = ?",
@@ -679,9 +719,13 @@ async fn scan_file(
         return Ok(Outcome::Updated(track_id));
     }
 
-    let mut probed = probe(path)?;
+    // ffprobe and the fingerprint read are blocking (subprocess + whole
+    // file): off the workers, onto the blocking pool.
+    let probe_path = path.to_path_buf();
+    let mut probed = run_blocking(move || probe(&probe_path)).await?;
     fill_derived(&mut probed, rel, path);
-    let fingerprint = sampled_fingerprint(path)?;
+    let fp_path = path.to_path_buf();
+    let fingerprint = run_blocking(move || sampled_fingerprint(&fp_path)).await?;
     let source_id = Uuid::new_v4().to_string();
     let track_id = Uuid::new_v4().to_string();
     // Provisional logical track first (FK on file_sources.track_id);
@@ -808,7 +852,7 @@ pub fn spawn_startup_scan(
 }
 
 /// Directory snapshot for NAS polling: rel path -> (size, mtime).
-fn dir_snapshot(root: &Path) -> std::collections::HashMap<String, (i64, i64)> {
+fn dir_snapshot_blocking(root: &Path) -> std::collections::HashMap<String, (i64, i64)> {
     let mut map = std::collections::HashMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -840,6 +884,20 @@ fn dir_snapshot(root: &Path) -> std::collections::HashMap<String, (i64, i64)> {
         }
     }
     map
+}
+
+/// Polling wrapper: the walk runs on the blocking pool — same contract as
+/// the scan path. A poll tick on a slow mount must never park a runtime
+/// worker; the spawn-time first snapshot walked the whole tree
+/// synchronously and froze the server the same way the startup scan did.
+async fn dir_snapshot(root: &Path) -> std::collections::HashMap<String, (i64, i64)> {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || dir_snapshot_blocking(&root))
+        .await
+        .unwrap_or_else(|err| {
+            tracing::error!(error = %err, "directory snapshot task failed");
+            std::collections::HashMap::new()
+        })
 }
 
 /// Spawn rescan machinery off the request path:
@@ -897,7 +955,7 @@ pub fn spawn_rescan_scheduler(
         if poll {
             // NAS / poll mode: directory diff on interval.
             tokio::spawn(async move {
-                let mut prev = dir_snapshot(&root.path);
+                let mut prev = dir_snapshot(&root.path).await;
                 // First tick waits one full interval (same reasoning as
                 // the scheduled rescan): tokio's `interval` fires
                 // immediately, and a t=0 diff scan would race the
@@ -914,7 +972,7 @@ pub fn spawn_rescan_scheduler(
                     if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
-                    let now = dir_snapshot(&root.path);
+                    let now = dir_snapshot(&root.path).await;
                     if now != prev {
                         prev = now;
                         let report = scan_root(&pool, &root).await;
