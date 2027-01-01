@@ -35,7 +35,12 @@ COPY . .
 RUN npm run build
 
 # Real build: deps are already compiled; only the locast crate rebuilds.
-RUN cargo build --release
+# cargo clean -p is mandatory, not cosmetic: context source mtimes can
+# predate the dummy-build artifacts, so cargo would consider the crate
+# fresh and ship the dummy binary (caught on the first published image:
+# a 434 KB stripped `fn main() {}` stub). Dropping the crate's artifacts
+# + fingerprint forces the real compile; dependency layers stay cached.
+RUN cargo clean -p locast && cargo build --release
 # Size trim (design decision 8): the default release profile does not strip.
 RUN strip target/release/locast
 
