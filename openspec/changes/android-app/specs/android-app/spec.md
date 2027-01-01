@@ -99,3 +99,13 @@ The client SHALL let the user configure the locast server endpoint (URL) of thei
 #### Scenario: Personal state is endpoint-scoped
 - **WHEN** the user switches to a different server endpoint
 - **THEN** cached personal state (queue mirror, flags, audio cache) from the previous endpoint is not served for the new one until that user authenticates there
+### Requirement: Native passkey enrollment is bound to the server by Digital Asset Links
+The deployment of the configured endpoint SHALL serve Digital Asset Links (`/.well-known/assetlinks.json`) at its host, binding the Android client's package name and APK signing-certificate SHA-256 fingerprint to the relying-party ID, so the platform credential manager can validate the RP ID for native registration; the binding SHALL carry both the credential-delegation and URL-handling relations required for passkey creation. When the binding is missing or stale (for example after a signing-key change), the client SHALL surface the credential manager's rejection as a typed failure with a clear message, never an opaque crash.
+
+#### Scenario: Enrollment proceeds when the DAL binding is valid
+- **WHEN** the endpoint serves an assetlinks.json binding the installed app's package and signing fingerprint to the RP ID
+- **THEN** the platform credential manager proceeds to the creation ceremony
+
+#### Scenario: Missing binding fails with a clear diagnostic
+- **WHEN** the endpoint serves no valid DAL binding for the installed app
+- **THEN** the credential manager rejects the creation and the client surfaces the rejection reason rather than crashing

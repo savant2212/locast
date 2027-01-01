@@ -1,12 +1,16 @@
 // Camera scan of the enrollment QR (enrollment-qr spec): first detection
 // wins and the raw scanned text pops to the caller, which owns parsing
-// and the rejection states. Camera denied/absent keeps the screen as an
-// explanation, never a crash (spec scenario "Camera unavailable keeps
-// manual entry").
+// and the rejection states. The camera only opens AFTER the runtime
+// permission grant — opening it during the dialog fails and would force
+// the user to re-enter the screen (drill finding, 2027-01-01). Camera
+// denied/absent keeps the screen as an explanation, never a crash (spec
+// scenario "Camera unavailable keeps manual entry").
 
 import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:permission_handler/permission_handler.dart';
+
+enum _CameraGate { requesting, ready, denied }
 
 class ScanScreen extends StatefulWidget {
   const ScanScreen({super.key});
@@ -18,7 +22,7 @@ class ScanScreen extends StatefulWidget {
 class _ScanScreenState extends State<ScanScreen> {
   final MobileScannerController _controller = MobileScannerController();
   bool _handled = false;
-  String? _permissionError;
+  _CameraGate _gate = _CameraGate.requesting;
 
   @override
   void initState() {
@@ -28,11 +32,8 @@ class _ScanScreenState extends State<ScanScreen> {
 
   Future<void> _ensurePermission() async {
     final status = await Permission.camera.request();
-    if (!status.isGranted && mounted) {
-      setState(() => _permissionError =
-          'Camera access is needed to scan the enrollment QR. '
-          'Manual entry remains available.');
-    }
+    if (!mounted) return;
+    setState(() => _gate = status.isGranted ? _CameraGate.ready : _CameraGate.denied);
   }
 
   void _onDetect(BarcodeCapture capture) {
@@ -56,14 +57,32 @@ class _ScanScreenState extends State<ScanScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Scan enrollment QR')),
-      body: _permissionError != null
-          ? Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Text(_permissionError!),
+      body: switch (_gate) {
+        _CameraGate.requesting => const Center(
+            child: Padding(
+              padding: EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CircularProgressIndicator(),
+                  SizedBox(height: 16),
+                  Text('Requesting camera access…'),
+                ],
               ),
-            )
-          : MobileScanner(controller: _controller, onDetect: _onDetect),
+            ),
+          ),
+        _CameraGate.denied => Center(
+            child: Padding(
+              padding: EdgeInsets.all(24),
+              child: Text(
+                'Camera access is needed to scan the enrollment QR. '
+                'Manual entry remains available.',
+              ),
+            ),
+          ),
+        _CameraGate.ready =>
+          MobileScanner(controller: _controller, onDetect: _onDetect),
+      },
     );
   }
 }

@@ -10,6 +10,7 @@
 - [x] 2.1 Kotlin auth channel over Credential Manager (`androidx.credentials` + `credentials-play-services-auth`) behind a passkey-provider interface (register / login / availability); GMS-absent → the spec'd "authentication unavailable" state; dependency audit keeps `com.google.android.gms` out of non-auth modules. Gate: provider-interface contract tests in Dart; device check of the availability path.
 - [ ] 2.2 Enrollment: admin token → platform passkey-creation ceremony → server verify (standard `webauthn-rs` contract; `ts/webauthn.ts` payload reference) → session + remembered login. Gate: device drill — enroll a fresh passkey on the test device; session established; server unchanged.
 - [ ] 2.3 Login + logout: remembered-login zero-typing assertion, session termination, indistinguishable failure errors per the user-auth baseline. Gate: device drill — zero-typing login on the enrolled device; the failure path reveals nothing about which case occurred.
+- [ ] 2.4 Serve the Digital Asset Links binding for native enrollment (design D11): `/.well-known/assetlinks.json` at the configured endpoint, nginx-direct, both relations, package + signing-cert SHA-256. Gate: the 2.2/3.1 drill pass through it (creation reaches the biometric prompt).
 
 ## 3. Playback + MediaSession + Android Auto
 

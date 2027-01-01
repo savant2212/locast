@@ -155,3 +155,21 @@ Gates:
 - Device drill deliberately deferred to the enrollment-qr scan path
   (that change's task 3.1): scan the CLI-printed terminal QR → fill →
   ceremony. 2.2 stays unchecked until the drill evidence is recorded.
+
+## 2.2 drill — first attempt failed on DAL binding (2027-01-01, re-drill pending)
+
+- Device drill against the VPS: options request + ceremony launch OK,
+  then GMS Credential Manager rejected creation:
+  `cvjs: [50152] RP ID cannot be validated` (RegistrationChimeraActivity,
+  pre-biometric). The app mapped and surfaced it cleanly
+  (`enroll: ceremony failure: passkey ceremony failed: …`) — the error
+  path itself worked as spec'd.
+- Root cause: GMS `ValidateRpIdOperation` validates native callers via
+  Digital Asset Links; `https://locast.savant.so/.well-known/
+  assetlinks.json` did not exist. Server options JSON verified correct
+  in the same pass (`rp.id = locast.savant.so`, throwaway-diag token).
+- Fix (design D11, task 2.4): assetlinks.json served nginx-direct with
+  both relations + the debug-keystore SHA-256 fingerprint; staged on the
+  VPS, awaiting the operator's sudo apply (nginx reload).
+- Also fixed from the same drill: scanner opened the camera during the
+  permission dialog (enrollment-qr notes).

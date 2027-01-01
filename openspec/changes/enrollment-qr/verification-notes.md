@@ -45,3 +45,11 @@
   login fixture → unauthenticated 401, authenticated issuance 200 with
   `/enroll?token=` url + `<svg` payload, unknown login 404, page
   renders).
+## 2.1 addendum — scanner permission ordering (drill finding, 2027-01-01)
+
+- Drill feedback: the first scan entry opened the camera while the
+  runtime permission dialog was up; the grant never restarted it, so
+  the user had to re-enter the screen. `ScanScreen` now gates on an
+  explicit camera state (requesting → ready/denied): the `MobileScanner`
+  builds only after the grant; denial keeps the explanation + manual
+  entry. No re-entry needed.
