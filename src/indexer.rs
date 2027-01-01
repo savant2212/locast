@@ -361,6 +361,25 @@ async fn record_root_health(pool: &SqlitePool, root: &RootConfig, walk_errors: u
     }
 }
 
+/// Flip `root`'s in-memory health to Degraded without touching timestamps
+/// or persistence (task-5.2 drill round 4). The walk calls this on its
+/// first enumeration error: a walk over a dead mount crawls through mount
+/// timeouts for minutes before it ends, and planning reads this state on
+/// every refill — the signal must not wait for walk end, or every skip
+/// during an outage lands on another unplayable pick. Persistence, the
+/// transition log, and recovery stay owned by `record_root_health` at
+/// walk end.
+fn mark_root_degraded_now(root: &Path) {
+    let key = root.to_string_lossy().to_string();
+    let mut map = ROOT_HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(key).or_insert(RootHealthState {
+        state: RootHealth::Unknown,
+        last_ok_at: None,
+        last_scan_at: None,
+    });
+    entry.state = RootHealth::Degraded;
+}
+
 /// Current health snapshot for `root` (Unknown until its first scan).
 /// Read side of the state machine: tests observe through it, and the
 /// stacked degraded-mode-caching change consumes it in production to
@@ -456,6 +475,18 @@ pub async fn scan_root(pool: &SqlitePool, root: &RootConfig) -> ScanReport {
             Err(err) => {
                 report.errors.push(err);
                 walk_errors += 1;
+                if walk_errors == 1 {
+                    // Early degraded signal (task-5.2 drill round 4): flip
+                    // the in-memory state now — planning reads it on every
+                    // refill, and waiting for walk end means every skip
+                    // during an outage lands on another unplayable pick
+                    // while the walk crawls through mount timeouts.
+                    mark_root_degraded_now(base);
+                    tracing::warn!(
+                        root = %base.display(),
+                        "root marked degraded on first enumeration error (early signal; walk-end marking still owns persistence)"
+                    );
+                }
                 continue;
             }
         };
@@ -1981,6 +2012,19 @@ mod tests {
         assert!(h.last_ok_at.expect("ok again") >= first_ok);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Early degraded signal (task-5.2 drill round 4): the walk flips the
+    /// in-memory state on its first enumeration error — without touching
+    /// timestamps or persistence (those stay owned by the walk-end path).
+    #[test]
+    fn early_degraded_mark_flips_state_without_side_facts() {
+        let root = std::path::Path::new("/locast-test-early-degraded");
+        crate::indexer::mark_root_degraded_now(root);
+        let h = crate::indexer::root_health(root);
+        assert_eq!(h.state, crate::indexer::RootHealth::Degraded);
+        assert!(h.last_ok_at.is_none(), "early mark fabricates no success");
+        assert!(h.last_scan_at.is_none(), "early mark fabricates no scan");
     }
 
     #[tokio::test]
