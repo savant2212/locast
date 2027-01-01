@@ -389,3 +389,32 @@ Timeout/error → unreachable → the same retryable 503, in seconds.
 **Still open for 5.2**: degraded marking (the outage scan was still
 crawling through CIFS timeouts at round's end), the fast-fail playback
 re-test on the redeployed image, and the tunnel-on recovery check.
+
+### Drill round 4 (latency-bound image `0be9cbea`): fast-fail confirmed, detection-latency gap found
+
+Tunnel off again. Containment held from the first probe (healthz 1.1–1.5
+ms ×3, workers idle, 0 restarts), and the **fast-fail cap verified
+live**: five `stream source unreachable` 503s at 14:38:35–45 spaced by
+the user's skip cadence (0.6–4.8 s apart), and the user confirmed
+"skipping itself takes [the] expected several seconds" — the 5 s bound,
+not the minutes-long park of round 3.
+
+**User-reported gap**: skipping an unavailable track led to another
+unavailable one — expected: the queue should lead to a *cached* track.
+Mechanism: degraded marking is scan-end-driven, and the outage walk
+crawls through CIFS timeouts for minutes; until it flips,
+`any_root_degraded()` is false → planning offers full-catalog picks →
+every skip 503s. The cached-set machinery (`replace_unplayable_upcoming`
++ `restrict_playable_now`) was ready; the *signal* arrived too late.
+
+**Fix (`6e9746a`)**: `mark_root_degraded_now()` — the walk flips the
+in-memory state on its **first** enumeration error (one warn log;
+timestamps/persistence/recovery stay owned by the walk-end
+`record_root_health`). Planning switches to the cached set within ~one
+mount timeout instead of minutes. Test: flip without side facts;
+`cargo test` 223/0, baseline unchanged.
+
+**Remaining for 5.2**: re-verify on the redeployed image with the
+tunnel still down (early marking fires within ~1 min → skip lands on a
+cached track → cached playback serves), then tunnel-on recovery (Ok
+transition + scan/fill resume) — then close.
