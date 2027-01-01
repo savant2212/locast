@@ -264,3 +264,30 @@ single-use tokens were consumed by the blocked attempts (normal
 single-use consumption). User decision 2027-01-02: no
 account-switch/re-add repair attempted; the documented limitation is
 accepted.
+
+## 2.3 device witness — second device, healthy round-trip (2027-01-02)
+
+Device 2: model A142, Android 17 (API 37), credential provider =
+**Bitwarden** — a third-party CredMan provider; the Google Password
+Manager path is not offered on this phone. Full 2.3 gate on a device
+where the platform shows its work:
+
+- Enroll: token → CredMan creation via Bitwarden → server verify →
+  `enroll: session established for admin` (01:23:36).
+- Logout: `logout: terminating session` (01:23:54).
+- Zero-typing assertion: `login: requesting assertion options`
+  (01:23:56) → provider unlock (Bitwarden UI is FLAG_SECURE —
+  screencap returns black over it; logs unaffected) → `login:
+  ceremony completed, verifying` → `login: session established for
+  admin` (01:24:01) → home shows "Signed in as admin / reachable".
+
+This witnesses the happy-path assertion clause on a healthy device and
+proves provider independence: the app round-trips through a non-GMS
+CredMan provider. The moto g(9) plus limitation above stands unchanged
+— it is provider/platform-specific (GMS 26.49.34 backport orphan-save
+on API 30), not an app-contract defect.
+
+Device-2 quirks (recorded, not blocking): a one-off Flutter engine
+stall right after the endpoint-save transition (black framebuffer,
+silent isolate, no crash; resolved by app restart); screencap returns
+black over FLAG_SECURE provider windows.
