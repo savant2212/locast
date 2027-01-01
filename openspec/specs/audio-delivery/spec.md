@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Deliver catalog tracks to the PWA as discrete audio streams with on-the-fly transcoding and per-track quality selection that adapts to client-measured throughput.
+Deliver catalog tracks to clients as discrete audio streams with on-the-fly transcoding and per-track quality selection that adapts to client-measured throughput.
 
 ## Requirements
 
@@ -18,10 +18,10 @@ The system SHALL serve an authenticated user's requested track as a discrete aud
 - **THEN** the system returns the requested byte range so playback can seek or resume
 
 ### Requirement: Server transcodes audio on the fly
-The system SHALL transcode source audio on demand into a browser-playable encoding when serving a track.
+The system SHALL transcode source audio on demand into a client-playable encoding when serving a track.
 
 #### Scenario: Source format requires transcoding
-- **WHEN** a requested track's source format is not served directly in a browser-compatible form
+- **WHEN** a requested track's source format is not served directly in a client-playable form
 - **THEN** the system transcodes it on the fly and delivers the transcoded audio
 
 #### Scenario: Transcoding failure is reported

@@ -2,15 +2,15 @@
 
 ## Purpose
 
-Allow each authenticated user to import their own ListenBrainz listening history from the PWA to seed personal sequencing without a cold-start period.
+Allow each authenticated user to import their own ListenBrainz listening history to seed personal sequencing without a cold-start period.
 
 ## Requirements
 
-### Requirement: Users import their own ListenBrainz export from the PWA
-The system SHALL provide an authenticated PWA action for a user to upload a ListenBrainz export ZIP and SHALL scope the imported data strictly to the authenticated session user, ignoring any username or user ID contained in the archive. The administrator SHALL NOT have an import endpoint for another user's history.
+### Requirement: Users import their own ListenBrainz export
+The system SHALL provide an authenticated client action for a user to upload a ListenBrainz export ZIP and SHALL scope the imported data strictly to the authenticated session user, ignoring any username or user ID contained in the archive. The administrator SHALL NOT have an import endpoint for another user's history.
 
-#### Scenario: User uploads an export in the PWA
-- **WHEN** an authenticated user selects and uploads a ListenBrainz export ZIP from the PWA
+#### Scenario: User uploads an export
+- **WHEN** an authenticated user selects and uploads a ListenBrainz export ZIP from the client
 - **THEN** the system imports the listens into that user's private history and reports a summary of imported, library-matched, and taste-only listens
 
 #### Scenario: Archive identity cannot override session identity
