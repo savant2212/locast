@@ -148,6 +148,12 @@ pub struct SelectionContext<'a> {
     /// Seed from [`selection_seed`] (per user + selection sequence).
     pub seed: [u8; 32],
     pub similar: Option<&'a SimilarArtists>,
+    /// True while a library root is degraded (task-5.2 drill round 4b):
+    /// the variety mechanisms (recent-repeat windows, artist cooldowns)
+    /// relax — during an outage the candidate set is the cached one and
+    /// those windows, fed by normal usage, can exhaust it entirely.
+    /// Playability and dislikes still apply.
+    pub degraded: bool,
 }
 
 /// Deterministic seed material: SHA-256 of `"{user_id}:{sequence}"` —
@@ -854,44 +860,51 @@ impl FeedbackRadioStrategy {
         {
             return false;
         }
-        // Recent-repeat: last N selected picks.
-        let n = cfg.recent_repeat_picks.min(run.working.len());
-        if n > 0
-            && run.working[run.working.len() - n..]
-                .iter()
-                .any(|s| s.track_id == view.track.id)
-        {
-            return false;
-        }
-        // Recent-repeat: played within the last D days (any outcome kind —
-        // partials count per Decision 3; skips count as plays).
-        let since = run.context.now_ms - (cfg.recent_repeat_days as i64) * DAY_MS;
-        if run
-            .events
-            .plays
-            .iter()
-            .any(|p| p.track_id == view.track.id && p.event_ts >= since)
-        {
-            return false;
-        }
-        // Artist cooldowns on the primary artist over the pick windows.
-        if let Some(artist) = &view.primary_artist {
-            let artist = artist.clone();
-            let count_in = |window: usize| -> usize {
-                let w = window.min(run.working.len());
-                if w == 0 {
-                    return 0;
-                }
-                run.working[run.working.len() - w..]
+        // Variety mechanisms relax while degraded (task-5.2 drill round
+        // 4b): the outage candidate set is the cached one, and the repeat/
+        // cooldown windows — fed by normal usage (played-and-skipped
+        // favorites) — can exhaust it entirely, leaving the queue empty
+        // during an outage. Playability (above) and dislikes still apply.
+        if !run.context.degraded {
+            // Recent-repeat: last N selected picks.
+            let n = cfg.recent_repeat_picks.min(run.working.len());
+            if n > 0
+                && run.working[run.working.len() - n..]
                     .iter()
-                    .filter(|s| self.primary_artist_of(run, &s.track_id).as_deref() == Some(artist.as_str()))
-                    .count()
-            };
-            if count_in(cfg.artist_cooldown_window) >= cfg.artist_cooldown_max {
+                    .any(|s| s.track_id == view.track.id)
+            {
                 return false;
             }
-            if count_in(cfg.artist_cooldown_window2) >= cfg.artist_cooldown_max2 {
+            // Recent-repeat: played within the last D days (any outcome
+            // kind — partials count per Decision 3; skips count as plays).
+            let since = run.context.now_ms - (cfg.recent_repeat_days as i64) * DAY_MS;
+            if run
+                .events
+                .plays
+                .iter()
+                .any(|p| p.track_id == view.track.id && p.event_ts >= since)
+            {
                 return false;
+            }
+            // Artist cooldowns on the primary artist over the pick windows.
+            if let Some(artist) = &view.primary_artist {
+                let artist = artist.clone();
+                let count_in = |window: usize| -> usize {
+                    let w = window.min(run.working.len());
+                    if w == 0 {
+                        return 0;
+                    }
+                    run.working[run.working.len() - w..]
+                        .iter()
+                        .filter(|s| self.primary_artist_of(run, &s.track_id).as_deref() == Some(artist.as_str()))
+                        .count()
+                };
+                if count_in(cfg.artist_cooldown_window) >= cfg.artist_cooldown_max {
+                    return false;
+                }
+                if count_in(cfg.artist_cooldown_window2) >= cfg.artist_cooldown_max2 {
+                    return false;
+                }
             }
         }
         true
@@ -1684,6 +1697,7 @@ mod tests {
             count,
             seed,
             similar: None,
+            degraded: false,
         }
     }
 
@@ -1978,6 +1992,7 @@ mod tests {
                     count: 1,
                     seed: selection_seed("user", i as i64),
                     similar: Some(&similar),
+                    degraded: false,
                 };
                 strat.select(&catalog, &events, &c).unwrap()
             })

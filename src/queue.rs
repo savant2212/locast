@@ -270,6 +270,7 @@ async fn refill(
         count: need,
         seed: sequencer::selection_seed(user_id, sequence),
         similar: similar.as_ref(),
+        degraded: planning.any_root_degraded(),
     };
     let strategy = FeedbackRadioStrategy::new(cfg.clone());
     let picks = strategy.select(&catalog, &events, &ctx)?;
@@ -1035,6 +1036,147 @@ mod tests {
         );
         let (n, _) = crate::warmcache::stats(&pool).await.unwrap();
         assert_eq!(n, 2, "no tail-track artifacts appeared");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Degraded refills relax the variety windows (task-5.2 drill round
+    /// 4b): the cached set is small and taste-concentrated, and the
+    /// repeat/cooldown windows fed by normal usage (the user's
+    /// played-and-skipped favorites — exactly the warmed tracks) can
+    /// exhaust it entirely, leaving the queue empty during an outage.
+    /// With the relaxation the degraded refill still picks from the
+    /// cached set; playability and dislikes still gate.
+    #[tokio::test]
+    async fn degraded_refill_relaxes_variety_windows() {
+        let dir = std::env::temp_dir().join(format!("locast-relax-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        let pool = crate::db::connect(dir.join("q.db").to_str().unwrap())
+            .await
+            .unwrap();
+        // t0/t1 share artist A (the taste-concentrated cached set);
+        // t2/t3 are artist B (no cached artifacts).
+        for (t, artist) in [("t0", "A"), ("t1", "A"), ("t2", "B"), ("t3", "B")] {
+            sqlx::query(
+                "INSERT INTO logical_tracks (id, artist, album, title, genre, year, \
+                 created_at, updated_at) VALUES (?, ?, ?, ?, 'Rock', 2020, 0, 0)",
+            )
+            .bind(t)
+            .bind(artist)
+            .bind(format!("Al{t}"))
+            .bind(format!("Ti{t}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO file_sources (id, track_id, root_path, rel_path, format, \
+                 encoding, bitrate, size_bytes, mtime, fingerprint, duration_ms, added_at) \
+                 VALUES (?, ?, ?, ?, 'flac', 'flac', 0, 1000, 0, NULL, 60000, ?)",
+            )
+            .bind(format!("s{t}"))
+            .bind(t)
+            .bind(root.to_string_lossy().to_string())
+            .bind(format!("f{t}.flac"))
+            .bind(now() - 5 * 86_400_000)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let cache = std::sync::Arc::new(
+            crate::stream::StreamCache::new(&dir.join("cache"), 64 * 1024 * 1024, 2, "opus", "ogg", 600)
+                .unwrap(),
+        );
+        let state = crate::AppState {
+            pool: pool.clone(),
+            roots: vec![crate::config::RootConfig {
+                path: root.clone(),
+                kind: crate::config::RootKind::Local,
+                watcher: crate::config::WatcherMode::Off,
+                poll_interval_secs: 300,
+            }],
+            config: crate::config::Config::default(),
+            local_roots: vec![root.to_string_lossy().to_string()],
+            webauthn: None,
+            auth_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(10_000, 60)),
+            stream_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(10_000, 60)),
+            import_limiter: std::sync::Arc::new(crate::ratelimit::RateLimiter::new(10_000, 60)),
+            stream_cache: std::sync::Arc::clone(&cache),
+        };
+        let c = Ctx {
+            pool: pool.clone(),
+            app: crate::router(state),
+        };
+        let cookie = user_cookie(&c, "relax-user").await;
+        let uid: (String,) =
+            sqlx::query_as("SELECT id FROM users WHERE login = 'relax-user'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let uid = uid.0;
+
+        // Warm artifacts for the whole cached set (t0/t1), fingerprinted
+        // the way the serving path computes them.
+        let local_roots = vec![root.to_string_lossy().to_string()];
+        for t in ["t0", "t1"] {
+            let by_track =
+                crate::dedupe::sources_for_tracks(&pool, &[t.to_string()], &local_roots).await;
+            let chosen = crate::dedupe::preferred_source(by_track.get(t).unwrap()).unwrap();
+            let version = crate::stream::source_version(chosen);
+            crate::warmcache::insert_artifact(
+                &pool,
+                &crate::warmcache::ArtifactRow {
+                    cache_key: format!("{t}-192-{version}"),
+                    track_id: t.to_string(),
+                    quality: 192,
+                    source_version: version,
+                    size_bytes: 10,
+                    path: format!("/cache/{t}.ogg"),
+                    warmed_at: crate::auth::now_ms_public(),
+                    last_served_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        // Exhaustion history: every variety window covers t0/t1 —
+        // recently selected (pick windows + artist cooldowns on artist A)
+        // and played today (days window).
+        crate::repo::append_selection(&pool, &uid, "t0", &["test".to_string()])
+            .await
+            .unwrap();
+        crate::repo::append_selection(&pool, &uid, "t1", &["test".to_string()])
+            .await
+            .unwrap();
+        for t in ["t0", "t1"] {
+            crate::repo::record_play(
+                &pool,
+                &uid,
+                &crate::repo::PlayRecord {
+                    track_id: t.to_string(),
+                    kind: "completed",
+                    position_ms: None,
+                    duration_ms: None,
+                    event_ts: now(),
+                    source: "client",
+                    import_job_id: None,
+                    id: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        crate::indexer::set_health_for_test(&root, crate::indexer::RootHealth::Degraded);
+
+        let q = get_queue(&c, &cookie).await;
+        assert_eq!(q["degraded"], true);
+        let depth = q["queueDepth"].as_i64().unwrap_or(0);
+        assert!(
+            depth >= 1,
+            "degraded refill must pick from the cached set despite the exhaustion history: {q}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
