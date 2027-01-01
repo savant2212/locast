@@ -2,7 +2,7 @@
 
 ## 1. Scaffold + server configuration
 
-- [ ] 1.1 Flutter app at `app/`: minSdk 30, targetSdk latest, debug + release build configs, APK build script/workflow producing an installable artifact. Gate: `flutter analyze` clean; debug APK installs and launches on the Android 11 test device.
+- [x] 1.1 Flutter app at `app/`: minSdk 30, targetSdk latest, debug + release build configs, APK build script/workflow producing an installable artifact. Gate: `flutter analyze` clean; debug APK installs and launches on the Android 11 test device.
 - [ ] 1.2 Server-endpoint setting (URL, persisted) with first-launch prompt before auth; Dart HTTP client with persistent cookie jar + platform TLS validation; reachability check and clear connection-error surface. Gate: app reaches the configured locast instance; a wrong/unreachable URL produces the clear error, not a hang.
 
 ## 2. Passkey auth
