@@ -83,9 +83,40 @@ Test stub unrefs the interval so it cannot keep the process alive.
 Gates re-run after the fix: `npm test` 4/4 suites (suite now 8 cases),
 no Rust changes (cargo baseline unaffected).
 
-## 3.2 — Server drill (pending)
+## 3.2 — Server drill round 1 (toggle ON) — 2027-01-01, image `dc8df25e`
 
-Planned: stop the locast container → toggle on: the PWA continues from the
-cached queue and pending feedback syncs after recovery; toggle off: classic
-halt with error statuses. Requires the production instance + a real device —
-coordinate with the user before stopping the container.
+Timeline (UTC):
+- 17:33 redeploy verified (healthz 6 ms, root Unknown→Ok, scan 1357/3).
+- 17:35:55 `docker stop locast` (clean stop, ~10 s; direct 8080 refused,
+  nginx 502) — outage ~5 min.
+- 17:36:18 first like during the outage answered 502 (pre-entry window —
+  fallback not yet engaged; the event was mirrored as pending anyway).
+- Fallback held through the outage: skips advanced the cached queue;
+  likes reported "Queued for sync."; playback never stalled on the dead
+  server.
+- 17:40:57 `docker start locast` (healthz 2.7 ms; warmset backlog 1154
+  @ rung 192, trickle-filling).
+- 17:41:22–31 recovery probe fired (<30 s): **all 35 pending events**
+  (26 skips + 9 likes, incl. the 502'd first like) flushed in order —
+  `feedback_events.received_ts` confirmed for every event, zero left
+  pending (`select count(*) ... where received_ts is null` = 0).
+
+Findings:
+1. **Recovery ripped the mid-play detour track** for the server head
+   ("track unexpectedly changed") — the immediate re-sync (inherited
+   task-6.5 semantics). Fixed by the deferred re-sync (task 4.1,
+   design decision 4): flush at recovery, resume the server queue at
+   the track's natural boundary (end or skip). Test cases 9 (end
+   boundary — detour completion NOT posted server-side) and 10 (skip
+   boundary — no skip feedback for the detour track) added; mutation
+   check: removing the boundary branch fails case 9. `npm test` 4/4,
+   suite now 10 cases, 2x isolated repeat clean.
+2. A like in the pre-entry window reported "Like failed (502)" although
+   the event was queued and later synced — wording/consistency
+   follow-up candidate (recorded; not this change's scope).
+3. Status empty after recovery, no error states, no restarts, nginx 200.
+
+## 3.2 — remaining
+
+Round 2 (toggle off → classic halt with honest statuses) + re-verification
+of the deferred re-sync (task 4.2).

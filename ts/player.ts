@@ -97,6 +97,12 @@ let prefetchGen = 0;
 /// feedback events are mirrored as pending for sync on reconnect.
 let offlineMode = false;
 let offlineQueue: string[] = [];
+/// Deferred re-sync (drill round 1 finding, design decision 4): set
+/// when the server recovers while a cached detour track is playing —
+/// the track finishes (or the user skips), then the server queue
+/// resumes. Cleared on offline re-entry (a re-failure voids the
+/// deferral; the next recovery cycle starts fresh).
+let resyncPending = false;
 
 // ------------------------------------------------------ quality / throughput
 // Task 6.3 (Decision 5): measured bytes/sec from recent track fetches;
@@ -596,6 +602,16 @@ async function onEnded(): Promise<void> {
     offlineAdvance();
     return;
   }
+  // Deferred re-sync boundary (design decision 4): the detour track
+  // finished — resume the server queue. The detour completion is not
+  // posted to the server (the track sits outside the server queue),
+  // matching offline semantics: no advance POST here.
+  if (resyncPending) {
+    resyncPending = false;
+    detourReturn = null;
+    await refresh();
+    return;
+  }
   // A `previoustrack` detour ended: restore the queue head (server queue
   // state was untouched during the detour).
   if (detourReturn !== null) {
@@ -669,6 +685,15 @@ async function onEnded(): Promise<void> {
 /// lands on the new head.
 async function onSkip(): Promise<void> {
   if (!current) return;
+  // Deferred re-sync boundary (design decision 4): the user skipped
+  // the detour track — it sits outside the server queue, so no skip
+  // feedback is posted for it; resume the server queue instead.
+  if (resyncPending) {
+    resyncPending = false;
+    detourReturn = null;
+    await refresh();
+    return;
+  }
   const trackId = current.trackId;
   const positionMs = Math.floor(audio.currentTime * 1000);
   const durationMs = Number.isFinite(audio.duration)
@@ -961,6 +986,7 @@ async function buildOfflineQueue(exclude: string | null): Promise<string[]> {
 async function enterOfflineMode(opts: { advance?: boolean } = {}): Promise<void> {
   if (offlineMode) return;
   const advance = opts.advance === true;
+  resyncPending = false; // a re-failure voids the deferred re-sync
   offlineMode = true;
   document.body.dispatchEvent(new Event("locast:offline"));
   offlineQueue = await buildOfflineQueue(current?.trackId ?? null);
@@ -997,7 +1023,16 @@ async function exitOfflineMode(): Promise<void> {
   offlineQueue = [];
   document.body.dispatchEvent(new Event("locast:online"));
   await flushPendingFeedback();
-  await refresh();
+  // Deferred re-sync (drill round 1 finding, design decision 4):
+  // re-syncing immediately rips the current detour track mid-play.
+  // Keep playing it to its natural boundary (end or skip), then
+  // resume the server queue.
+  if (current == null) {
+    await refresh();
+    return;
+  }
+  resyncPending = true;
+  setStatus("Server recovered — resuming the server queue after this track.");
 }
 
 /// Recovery probe (resilient-offline-fallback): offline entry can now

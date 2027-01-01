@@ -6,8 +6,9 @@
 // Covers: unhealthy server -> cached-queue fallback, healthy server ->
 // normal skip path (false-positive guard), 401 -> auth flow, advance
 // failure -> fallback, the per-device toggle (disabled -> classic
-// halt, persisted across instances; cache/prefetch unaffected), and
-// server-side-outage recovery (recovery probe + feedback flush).
+// halt, persisted across instances; cache/prefetch unaffected),
+// server-side-outage recovery (recovery probe + feedback flush), and
+// the deferred re-sync at both track boundaries (end, skip).
 // Run: `npm test`.
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
@@ -102,6 +103,7 @@ URL.revokeObjectURL = () => {};
 // for a fetch-level TypeError (connection dead).
 const mode = {};
 const feedbackPosts = [];
+let advancePosts = 0;
 let head = "t1";
 const NEXT_HEAD = { t1: "t2", t2: "t3", t3: null };
 const queueFor = () => ({
@@ -137,6 +139,7 @@ globalThis.fetch = async (url, init = {}) => {
     return json({ ok: true }, mode.feedbackStatus);
   }
   if (u === "/api/me/queue/advance" && method === "POST") {
+    advancePosts += 1;
     return json({ nowPlaying: null }, mode.advanceStatus);
   }
   if (u.startsWith("/api/catalog/tracks/")) return json({ error: "no metadata" }, 404);
@@ -226,6 +229,7 @@ function resetCase() {
   elements.clear();
   bodyEvents.length = 0;
   feedbackPosts.length = 0;
+  advancePosts = 0;
   head = "t1";
   Object.assign(mode, {
     queueStatus: 200,
@@ -462,6 +466,95 @@ await seedUser("u8", ["c1"]);
     feedbackPosts.some((e) => e.type === "like" && e.trackId === "c1"),
     "the offline like was POSTed during the flush",
   );
+}
+
+// 9. Deferred re-sync — track-end boundary (drill round 1 finding):
+//    recovery flushes feedback but keeps the current cached track
+//    playing; the server queue resumes only when the track ends, and
+//    the detour completion is not posted server-side.
+resetCase();
+await seedUser("u9", ["c1"]);
+{
+  const mod = await freshPlayer();
+  await mod.init({ userId: "u9" });
+  await waitFor(() => el("audio").src.includes("/api/stream/t1"), "head track loads");
+  mode.queueStatus = 503;
+  mode.feedbackStatus = 503;
+  el("audio")._fire("error");
+  await waitFor(() => el("audio").src.startsWith("blob:"), "fallback engaged");
+  el("btn-like")._fire("click");
+  await waitForAsync(
+    async () => (await listPendingFor("u9")).length >= 1,
+    "offline like mirrored as pending",
+  );
+  // Recovery: flush happens, but the current track is NOT ripped.
+  mode.queueStatus = 200;
+  mode.feedbackStatus = 200;
+  await mod.recheckServerRecovery();
+  await waitFor(() => bodyEvents.includes("locast:online"), "recovery detected");
+  assert.ok(
+    el("audio").src.startsWith("blob:"),
+    "the current cached track keeps playing after recovery",
+  );
+  await waitFor(
+    () => /Server recovered/.test(el("player-status").textContent),
+    "status announces the deferred re-sync",
+  );
+  await waitForAsync(
+    async () => (await listPendingFor("u9")).length === 0,
+    "pending feedback flushed at recovery",
+  );
+  // Boundary: the track ends — the server queue resumes.
+  mode.streamStatus = 200;
+  el("audio")._fire("ended");
+  await waitFor(
+    () => el("audio").src.includes("/api/stream/t1"),
+    "server queue resumes at the track boundary",
+  );
+  assert.equal(
+    advancePosts,
+    0,
+    "the detour completion is not posted server-side",
+  );
+  assert.ok(
+    !feedbackPosts.some((e) => e.type === "skip"),
+    "no skip feedback invented at the boundary",
+  );
+}
+
+// 10. Deferred re-sync — skip boundary: a user skip during the
+//     deferral window resumes the server queue without posting a skip
+//     for the detour track (it sits outside the server queue).
+resetCase();
+await seedUser("u10", ["c1"]);
+{
+  const mod = await freshPlayer();
+  await mod.init({ userId: "u10" });
+  await waitFor(() => el("audio").src.includes("/api/stream/t1"), "head track loads");
+  mode.queueStatus = 503;
+  mode.feedbackStatus = 503;
+  el("audio")._fire("error");
+  await waitFor(() => el("audio").src.startsWith("blob:"), "fallback engaged");
+  mode.queueStatus = 200;
+  mode.feedbackStatus = 200;
+  await mod.recheckServerRecovery();
+  await waitFor(() => bodyEvents.includes("locast:online"), "recovery detected");
+  assert.ok(
+    el("audio").src.startsWith("blob:"),
+    "the current cached track keeps playing after recovery",
+  );
+  // Boundary: the user skips the detour track.
+  mode.streamStatus = 200;
+  el("btn-skip")._fire("click");
+  await waitFor(
+    () => el("audio").src.includes("/api/stream/t1"),
+    "server queue resumes at the skip boundary",
+  );
+  assert.ok(
+    !feedbackPosts.some((e) => e.type === "skip" && e.trackId === "c1"),
+    "no skip feedback posted for the detour track",
+  );
+  assert.equal(advancePosts, 0, "no advance POST during the deferral window");
 }
 
 console.log("resilient offline-fallback checks passed");
