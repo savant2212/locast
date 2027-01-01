@@ -334,3 +334,33 @@ retryable 503 faster.
 
 **Status**: 5.2 stays open — the drill must be re-run against the fixed
 image (needs push authorization → CI → redeploy) for clean evidence.
+
+### Drill round 2 (fixed serve-path image): third starvation site found
+
+Redeployed the round-1 fix (image `d156c357`, CI 53149621965); baseline
+green (healthz 3.4 ms, root ok, scan re-discovering the outage-skipped
+Godsmack files). Tunnel toggled off again: HTTP stayed fast for ~2 min
+(workers idle, D-state waits isolated on the blocking pool) — then the
+user's reload + skip froze it again (both workers D on `wait_for_response`;
+"skip won't work, reloading blocks login on passkey request").
+
+**Root cause — third instance**: `warmset::resolve_source`'s synchronous
+`abs_path.is_file()`, called from `prewarm_head` — which every queue GET
+(the player's constant polling), advance, and skip/dislike feedback
+**await**. One player poll against the dead mount parked both workers.
+(The round-1 serve-path fix was working; this is the queue-side twin.)
+
+**Fix (`6f6ed92`)**: (a) `resolve_source` reachability via
+`tokio::fs::metadata` (blocking pool); (b) `prewarm_head` detached —
+spawned, never awaited — its doc always said fire-and-forget, but all
+four call sites awaited it, so even with (a) the *response* would wait
+on blocking-pool CIFS timeouts (nginx 504 persists). Audit closure:
+`refill`/`playable_now_set`/`resolve_choice` DB-only; stream.rs cache-dir
+scans local disk; readyz + status probes `spawn_blocking`. `cargo test`
+222/0, 6-warning baseline unchanged.
+
+**Recovery note**: while the mount is dead, container recreate is
+impossible — Docker's bind preflight stats the source path and a dead
+CIFS mountpoint answers "Host is down" → "source path does not exist".
+Recovery paths: CIFS soft-timeout clears the park (~6–8 min), or the
+tunnel comes back and the parked waits complete.
