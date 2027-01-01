@@ -281,3 +281,56 @@ reads the whole file but hashes only head + last 1 MiB — a seek-based read
 would cut scan bytes ~3.5x on slow mounts with byte-identical fingerprint
 values; stream.rs cache-dir maintenance and the imports spool use std::fs
 on local disk (fast, not a starvation risk).
+
+## Task 5.2 — outage drill, first pass (2027-01-01): found a second starvation site
+
+Drill: Windows WireGuard tunnel toggled OFF mid-scan (1022 tracks indexed,
+baseline captured first: healthz/readyz 200, 0 restarts, root ok).
+
+**Finding — the outage contract failed on the serve path.** The server went
+fully unresponsive (healthz/readyz 000; the user's skip attempt surfaced as
+an nginx 504). `ps -L` showed both tokio workers (early TIDs, created with
+the runtime) in D state on CIFS waits (`wait_for_response`) — the blocking
+pool held the scan/fill I/O correctly, but a second synchronous library
+stat was running on a worker: `stream.rs`'s cache-miss reachability check
+(`source.abs_path.is_file()`) in the on-demand serve path. The player's
+next-track request (plus its prefetch) triggered it — exactly the scenario
+the path's retryable-503 contract exists for. The skip path itself is
+clean: `on_skip` → `refill` is a pure DB read (audited).
+
+**Fix**: the reachability stat now runs via `tokio::fs::metadata`
+(blocking pool) — same pattern as the warmset fill check. `cargo test`:
+222 passed / 0 failed. Audit closed the remaining request-path surfaces:
+queue/advance/refill/feedback = DB-only; `prewarm_head` catalog-only +
+fire-and-forget; `check_roots` (readyz) and the status CLI probe both run
+inside `spawn_blocking`; imports spool is `<db_dir>/imports-spool` (local
+disk). No other sync mount I/O on a worker.
+
+**Self-recovery observed** (soft-mount behavior, worth keeping): after the
+CIFS soft/reconnect timeout expired (~6–8 min), the parked threads moved
+D → S (`cifs_wait_for_server_reconnect`), file ops began failing fast, and
+HTTP recovered on its own (healthz 200, ttfb ~2 s under scan-error load;
+`stream source unreachable` 503 logged — the contract firing correctly).
+The interrupted scan completed at 14:05:19 with the mount dead: catalog
+intact (1025 tracks), per-file failures logged as skips (no catalog
+loss), `walk_errors > 0` → server-side root marked Degraded (persisted
+`last_ok_at` stayed NULL → CLI "last ok never").
+
+**Surface-semantics note (not a bug, recorded for the 5.2 re-drill)**: the
+status CLI's per-root line and readyz probe `read_dir` live — CIFS kept
+serving cached directory listings during the outage, so the CLI said
+`root ok` while the server's state machine said Degraded (file-level ops
+failing). Degraded marking keys on enumeration errors; a pure file-op
+outage with cached listings keeps those surfaces green while streams
+503. Re-drill acceptance should therefore check the server-side signals
+(walk-error log + degraded mode in the web UI / warm-set lines), not only
+the CLI root line.
+
+Residual (accepted, follow-up candidate): during an outage a cache-miss
+stream request now parks on a blocking-pool thread until the mount's soft
+timeout errors it (~minutes) before the 503 — the server stays responsive
+(that was the invariant), but an app-level stat timeout could return the
+retryable 503 faster.
+
+**Status**: 5.2 stays open — the drill must be re-run against the fixed
+image (needs push authorization → CI → redeploy) for clean evidence.
