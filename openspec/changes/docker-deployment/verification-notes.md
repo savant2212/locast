@@ -476,3 +476,26 @@ dead-end messaging is misleading); (3) the recorded surface split —
 CLI root line / readyz say "readable" during cache-served outages
 (CIFS attribute cache keeps `read_dir` succeeding) while the server's
 state machine says Degraded.
+
+### Recovery leg (drill 4b): recovery deadlock found, fixed, re-verification pending
+
+Tunnel restored, but the queue stayed empty: the post-cut scan completed
+silently at 15:04:53 (`Degraded→Degraded` — no transition log), and then
+**no scan ran for 15+ minutes** despite three poll intervals. Cause: the
+poll watcher is strictly snapshot-diff driven (`now != prev` → scan), and
+a static library behind the CIFS attribute cache keeps serving an
+identical listing — recovery depended on content changing, and the only
+other scan path is the hourly scheduled rescan (default `schedule_secs
+= 3600`). `locast rescan` (CLI) scans in its own process and cannot flip
+the server's in-memory health, so it does not unstick the queue.
+
+Fix (`f666e2f`): the poll loop forces a scan while the root is Degraded —
+clean scan → Ok within one poll interval; still failing → retries next
+tick. Change-driven detection unchanged for healthy roots. Test:
+degraded + unchanged snapshot recovers to Ok (224/0).
+
+Interim relief while awaiting the redeploy: container restart (startup
+scan) — the redeploy's own restart subsumes it. Re-verification on the
+redeployed image: cut → marking → skip-to-cached → restore → **Ok
+transition within one poll interval without content change** → queue
+refills → playback. Then 5.2 closes.
