@@ -188,3 +188,14 @@ Gates:
   `android:apk-key-hash:<hash>`, never a web origin.
 - Fix lives in the companion change `native-passkey-origins` (design
   D12); this drill completes with its task 2.2 re-drill.
+
+## 2.2/2.4 — Drill passed end-to-end (2027-01-02)
+
+Final chain on the test device (moto g(9) plus, API 30, GMS):
+scan QR → options → Credential Manager creation ceremony (DAL-validated
+rp id, biometric) → server verify accepts the native facet origin
+(`native-passkey-origins`) → `enroll: session established for admin` →
+home shows "Signed in as admin" + endpoint reachable. Server log:
+`passkey enrolled; session established`. Tasks 2.2 and 2.4 closed;
+remembered-login zero-typing assertion remains for 2.3 (the session
+persists across the drill's app restarts via SessionStore).

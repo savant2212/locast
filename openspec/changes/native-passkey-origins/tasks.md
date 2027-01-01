@@ -7,5 +7,5 @@
 
 ## 2. Deploy + drill
 
-- [ ] 2.1 Ship the binary first (CI image → VPS pull + container recreate — `deny_unknown_fields` ordering), then add `native_origins` to the VPS config (the app's facet hash) and restart the container. Gate: config loads; service healthy.
-- [ ] 2.2 Re-drill enrollment on the test device with a fresh token: ceremony → verify → session; logcat shows the stamped facet origin matching the configured value. Completes android-app task 2.2's device drill together with enrollment-qr task 3.1.
+- [x] 2.1 Ship the binary first (CI image → VPS pull + container recreate — `deny_unknown_fields` ordering), then add `native_origins` to the VPS config (the app's facet hash) and restart the container. Gate: config loads; service healthy.
+- [x] 2.2 Re-drill enrollment on the test device with a fresh token: ceremony → verify → session; logcat shows the stamped facet origin matching the configured value. Completes android-app task 2.2's device drill together with enrollment-qr task 3.1.

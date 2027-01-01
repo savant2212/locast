@@ -53,3 +53,14 @@
   explicit camera state (requesting → ready/denied): the `MobileScanner`
   builds only after the grant; denial keeps the explanation + manual
   entry. No re-entry needed.
+
+## 3.1 — VPS drill (2027-01-02, passed)
+
+- Token issued on the VPS for an existing login; the terminal QR was
+  scanned with the test phone through the app's scan path — this drill
+  is also where the scanner permission-ordering bug surfaced (user had
+  to re-enter scan mode; fixed in the 2.1 addendum, re-exercised
+  cleanly afterwards).
+- Ceremony completed and the session was established (full chain and
+  server-side evidence in native-passkey-origins' verification notes —
+  the same drill also closed android-app task 2.2's device drill).

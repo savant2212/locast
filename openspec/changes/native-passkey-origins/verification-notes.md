@@ -29,3 +29,22 @@
 - Expected re-drill evidence: logcat `enroll: clientDataJSON origin:
   android:apk-key-hash:…` matching the configured facet, then
   `enroll: session established for …`.
+## 2.1/2.2 — Deploy + re-drill (2027-01-02, passed)
+
+- Deploy in ordering: CI image published for c6e1e1a1…; VPS container
+  recreated on it (revision label == HEAD), config backup taken, then
+  `native_origins` added to the [webauthn] section before first start;
+  service healthy, healthz 200 local + external. Rollback containers
+  kept (locast-qr, locast-old).
+- Re-drill logcat chain (test device, fresh token):
+  `passkey provider available: true` → `enroll: requesting
+  registration options` → **`enroll: clientDataJSON origin:
+  android:apk-key-hash:xDBtgkbZNoRja6W0HAEXfZ3x4AKEo-gssOXY7zaupb8`**
+  (byte-identical to the configured facet — the telemetry's purpose) →
+  `enroll: ceremony completed, verifying` → `enroll: session
+  established for admin` → probe HTTP 200.
+- Server: `passkey enrolled; session established
+  user_id="1ac354f4-8932-4b1f-b162-82903cacd315"` — no origin
+  rejection this time.
+- Device screen: signed-in home shows the endpoint
+  (https://locast.savant.so), "Signed in as admin", "reachable".

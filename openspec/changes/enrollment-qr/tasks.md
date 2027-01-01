@@ -11,4 +11,4 @@
 
 ## 3. Drill
 
-- [ ] 3.1 Issue a token on the VPS (`locast token issue <existing login>`), scan its terminal QR with the test phone, complete the ceremony; session established; record evidence in the change's verification notes (this also completes the `android-app` task-2.2 device drill through the scan path).
+- [x] 3.1 Issue a token on the VPS (`locast token issue <existing login>`), scan its terminal QR with the test phone, complete the ceremony; session established; record evidence in the change's verification notes (this also completes the `android-app` task-2.2 device drill through the scan path).
