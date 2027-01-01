@@ -13,4 +13,4 @@
 
 ## 3. Closeout
 
-- [ ] 3.1 With 5.2's cache-serve clause evidenced: sync the `audio-delivery` delta into the main spec and archive this change (openspec-archive-change flow), then close docker-deployment task 5.2 with the full four-round + micro-drill evidence set.
+- [x] 3.1 With 5.2's cache-serve clause evidenced: sync the `audio-delivery` delta into the main spec and archive this change (openspec-archive-change flow), then close docker-deployment task 5.2 with the full four-round + micro-drill evidence set. (5.2 closed in `0fbc626`; sync + archive executed in this flow.)

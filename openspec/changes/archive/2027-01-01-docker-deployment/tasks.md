@@ -7,7 +7,7 @@
 
 ## 2. Deployment wiring
 
-- [ ] 2.1 Add a compose example wiring the volume layout around the **published image** (`ghcr.io/savant2212/locast`): server-local-disk dirs for the db, warm cache, `backups/`, `imports-spool/`; music root bind-mounted read-only; config file mounted and selected via `LOCAST_CONFIG`; port publish. Include a plain `docker run` equivalent (pulling the published image) for engines without compose. Verify: `docker compose config` validates the example; the `docker run` form is documented alongside.
+- [ ] 2.1 (DEFERRED to a later change — user decision 2027-01-01: compose validation skipped for now; the deployment used the recorded `docker run` spec with equivalent verification — image pull, health, restarts, containment.) Add a compose example wiring the volume layout around the **published image** (`ghcr.io/savant2212/locast`): server-local-disk dirs for the db, warm cache, `backups/`, `imports-spool/`; music root bind-mounted read-only; config file mounted and selected via `LOCAST_CONFIG`; port publish. Include a plain `docker run` equivalent (pulling the published image) for engines without compose. Verify: `docker compose config` validates the example; the `docker run` form is documented alongside.
 - [x] 2.2 Add a server `locast.toml` example (listen/bind address, `db_path` under the data volume, `[[library_roots]]` at the read-only bind path, `[transcode]` `cache_dir` under the cache volume + 20 GiB budget). Verify: the example parses and validates against the current config schema.
 
 ## 3. Registry and CI
