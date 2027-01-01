@@ -28,10 +28,58 @@ class _AuthScreenState extends State<AuthScreen> {
   String? _status;
   bool _busy = false;
 
+  /// `enroll` (token) or `login` (zero-typing assertion on the
+  /// remembered login). A remembered login makes `login` the default;
+  /// the user can always switch modes, and a failed assertion offers
+  /// the token path so a revoked credential never traps the user.
+  late String _mode;
+  late String? _remembered;
+
+  @override
+  void initState() {
+    super.initState();
+    _remembered =
+        widget.auth.sessions.rememberedLogin(widget.auth.client.endpoint);
+    _mode = _remembered == null ? 'enroll' : 'login';
+  }
+
   @override
   void dispose() {
     _token.dispose();
     super.dispose();
+  }
+
+  Future<void> _login() async {
+    final login = _remembered;
+    if (login == null) return;
+    setState(() {
+      _busy = true;
+      _status = 'Requesting assertion options…';
+    });
+    try {
+      final user = await widget.auth.login(login);
+      if (!mounted) return;
+      widget.onSignedIn(user);
+    } on PasskeyCeremonyException catch (err) {
+      debugPrint('login: ceremony failure: $err');
+      if (!mounted) return;
+      setState(() => _status = switch (err.failure) {
+            PasskeyCeremonyFailure.cancelled => 'Passkey sign-in was cancelled.',
+            PasskeyCeremonyFailure.unavailable =>
+              'Authentication unavailable: this device has no working '
+                  'passkey provider.',
+            PasskeyCeremonyFailure.failed =>
+              'Passkey sign-in failed${err.detail == null ? '' : ': ${err.detail}'}',
+          });
+    } on LocastException catch (err) {
+      // The server's indistinguishable error, verbatim: unknown login,
+      // disabled account, and bad assertion produce the same string.
+      debugPrint('login: server failure: ${err.message}');
+      if (!mounted) return;
+      setState(() => _status = 'Sign-in failed: ${err.message}');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _enroll() async {
@@ -94,6 +142,7 @@ class _AuthScreenState extends State<AuthScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final remembered = _remembered;
     return Scaffold(
       appBar: AppBar(title: const Text('locast')),
       body: Padding(
@@ -102,29 +151,59 @@ class _AuthScreenState extends State<AuthScreen> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             const SizedBox(height: 24),
-            Text('Sign in with a passkey',
-                style: Theme.of(context).textTheme.headlineSmall),
-            const SizedBox(height: 8),
-            const Text(
-              'Enrollment uses a single-use token from your administrator. '
-              'Your passkey stays on this device.',
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              controller: _token,
-              decoration: const InputDecoration(labelText: 'Enrollment token'),
-              onSubmitted: (_) => _busy ? null : _enroll(),
-            ),
-            const SizedBox(height: 16),
-            FilledButton(
-              onPressed: _busy ? null : _enroll,
-              child: Text(_busy ? 'Creating passkey…' : 'Create passkey'),
-            ),
-            const SizedBox(height: 8),
-            OutlinedButton(
-              onPressed: _busy ? null : _scan,
-              child: const Text('Scan QR instead'),
-            ),
+            if (_mode == 'login' && remembered != null) ...[
+              Text('Welcome back',
+                  style: Theme.of(context).textTheme.headlineSmall),
+              const SizedBox(height: 8),
+              const Text(
+                'Continue with your passkey — nothing to type. '
+                'Your passkey stays on this device.',
+              ),
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: _busy ? null : _login,
+                child: Text(
+                    _busy ? 'Signing in…' : 'Continue as $remembered'),
+              ),
+              const SizedBox(height: 8),
+              TextButton(
+                onPressed: _busy ? null :
+                    () => setState(() => _mode = 'enroll'),
+                child: const Text('Enroll with a token instead'),
+              ),
+            ] else ...[
+              Text('Sign in with a passkey',
+                  style: Theme.of(context).textTheme.headlineSmall),
+              const SizedBox(height: 8),
+              const Text(
+                'Enrollment uses a single-use token from your administrator. '
+                'Your passkey stays on this device.',
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: _token,
+                decoration: const InputDecoration(labelText: 'Enrollment token'),
+                onSubmitted: (_) => _busy ? null : _enroll(),
+              ),
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: _busy ? null : _enroll,
+                child: Text(_busy ? 'Creating passkey…' : 'Create passkey'),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton(
+                onPressed: _busy ? null : _scan,
+                child: const Text('Scan QR instead'),
+              ),
+              if (remembered != null) ...[
+                const SizedBox(height: 8),
+                TextButton(
+                  onPressed: _busy ? null :
+                      () => setState(() => _mode = 'login'),
+                  child: Text('Continue as $remembered'),
+                ),
+              ],
+            ],
             if (_status != null) ...[
               const SizedBox(height: 16),
               Text(_status!),

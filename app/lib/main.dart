@@ -147,6 +147,25 @@ class _AppRootState extends State<AppRoot> {
           ),
         ));
       },
+      onSignedOut: () async {
+        // Session termination: server destroys the row, the local
+        // session cookie goes with it, the remembered login stays for
+        // the zero-typing assertion on next sign-in.
+        final prefs = await SharedPreferences.getInstance();
+        final store = SessionStore(SharedPreferencesStore(prefs));
+        final client = LocastClient(endpoint, store);
+        try {
+          await AuthService(
+            client: client,
+            provider: MethodChannelPasskeyProvider(),
+            sessions: store,
+          ).logout();
+        } finally {
+          client.dispose();
+        }
+        if (!mounted) return;
+        setState(() => _user = null);
+      },
     );
   }
 }
@@ -245,12 +264,14 @@ class HomeScreen extends StatefulWidget {
   final Endpoint endpoint;
   final SessionUser user;
   final VoidCallback onChangeServer;
+  final VoidCallback onSignedOut;
 
   const HomeScreen({
     super.key,
     required this.endpoint,
     required this.user,
     required this.onChangeServer,
+    required this.onSignedOut,
   });
 
   @override
@@ -308,6 +329,10 @@ class _HomeScreenState extends State<HomeScreen> {
             TextButton(
                 onPressed: widget.onChangeServer,
                 child: const Text('Change server')),
+            const SizedBox(height: 8),
+            TextButton(
+                onPressed: widget.onSignedOut,
+                child: const Text('Log out')),
           ],
         ),
       ),

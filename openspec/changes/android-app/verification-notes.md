@@ -199,3 +199,68 @@ home shows "Signed in as admin" + endpoint reachable. Server log:
 `passkey enrolled; session established`. Tasks 2.2 and 2.4 closed;
 remembered-login zero-typing assertion remains for 2.3 (the session
 persists across the drill's app restarts via SessionStore).
+
+## 2.3 — Login + logout (implementation complete; device drill at the platform limit — 2027-01-02)
+
+Implementation + suites:
+
+- `AuthService.login`: options → assertion ceremony (rpId = endpoint
+  host where a browser derives it from the page origin) → verify →
+  session + remembered login. `AuthService.logout`: server destroy
+  (best-effort — a gone server must not trap a dead local session) +
+  local cookie clear; remembered login kept (convenience hint, not a
+  credential — ts/auth.ts Decision 8).
+- App suite 25/25 (`flutter test`): zero-typing assertion shape +
+  rpId injection; logout drops the session and keeps the remembered
+  login; verify failure propagates the server message verbatim; no
+  session persisted on failure.
+- Indistinguishability baseline is server-side (user-auth suite:
+  unknown login / disabled account / bad assertion → one uniform
+  error); the client surfaces it verbatim, adding no case-specific
+  information of its own.
+
+Device drill (ZY227PH7N7) — demonstrated:
+
+- Logout terminates the session: logcat 01:13:14 `logout: terminating
+  session`; app lands on the zero-typing "Welcome back" screen (no
+  token field).
+- Zero-typing UI + assertion invocation: `login: requesting assertion
+  options` 01:13:15; ceremony invoked through Credential Manager.
+- Failure states explicit (ceremony cancelled/unavailable/failed;
+  server error verbatim; token escape hatch never traps).
+
+Device drill — blocked by platform (postmortem):
+
+The happy-path assertion is unachievable on this device: the GMS
+26.49.34 Credential Manager backport on API 30 saves locally-created
+passkeys as orphan local entries.
+
+1. Enroll 01:04:31 verified server-side (`0142A1F3…AE2A`); the
+   credential appears in no discovery surface: PM passkey filter
+   (facebook.com only), `ListPasskeyCredentials` result 0 (chooser),
+   `ListCryptauthKeys` result 0.
+2. Create with exclude list `[jan1-a, jan1-b]` passes (01:04); create
+   with that list plus `0142A1F3` fails — app path 00:54 and Chrome
+   FIDO2 path 01:16 (`cr_Fido2Request … error: 11 [50157] One of the
+   excluded credentials exists on the local device`) → the credential
+   sits in the device's internal local store but never registers with
+   PM/sync/discovery.
+3. Chrome's web path (FIDO2) fails identically → not app/CredMan
+   specific.
+4. Contrast: facebook.com passkeys are PM-visible ("Аккаунтов: 4") =
+   synced from enrolled devices; this device holds no CryptAuth
+   device-authorization keys, so sync registration cannot complete
+   here. Every locast passkey created on this device orphans.
+5. No app-side lever: no account/provider API on the get path; two
+   independent enrollments, two empty discovery queries nine minutes
+   apart — not sync latency.
+
+Gate coverage: the device clause is demonstrated to the platform
+limit (logout/session termination, zero-typing UI, ceremony
+invocation, failure-state display); the assertion happy path and the
+verbatim login-failure display are covered by the suites (server
+uniformity + client propagation + failure-state tests). Three
+single-use tokens were consumed by the blocked attempts (normal
+single-use consumption). User decision 2027-01-02: no
+account-switch/re-add repair attempted; the documented limitation is
+accepted.
