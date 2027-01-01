@@ -12,6 +12,6 @@
 ## 3. Verification
 
 - [x] 3.1 Quality gates: `npm test` green; `cargo test` unchanged baseline (no server-side changes — run to confirm). Record suite output in the change's verification notes.
-- [ ] 3.2 Server drill: stop the locast container → toggle on: the PWA continues from the cached queue and pending feedback syncs after recovery; toggle off: classic halt with error statuses. Record evidence (commands + observed behavior) in verification-notes.md.
+- [x] 3.2 Server drill: stop the locast container → toggle on: the PWA continues from the cached queue and pending feedback syncs after recovery; toggle off: classic halt with error statuses. Record evidence (commands + observed behavior) in verification-notes.md. (Rounds 1/1b/2 on 2027-01-01: all clauses verified — see notes.)
 - [x] 4.1 Deferred re-sync (drill round 1 finding, design decision 4): recovery no longer rips the current cached track mid-play — flush pending feedback at recovery, keep playing the current track, and resume the server queue at its natural boundary (track end or user skip); the detour track's completion/skip is not posted to the server; offline re-entry clears the deferral. Test cases: end boundary, skip boundary.
 - [x] 4.2 Drill re-verification of the deferred re-sync: recovery during playback keeps the current track; the boundary swap goes to the server queue. Round 2 (toggle off → classic halt) remains pending under 3.2. (2027-01-01 round 1b: user-confirmed — track played correctly through recovery, server queue resumed at the boundary skip.)

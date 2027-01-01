@@ -116,11 +116,6 @@ Findings:
    follow-up candidate (recorded; not this change's scope).
 3. Status empty after recovery, no error states, no restarts, nginx 200.
 
-## 3.2 — remaining
-
-Round 2 (toggle off → classic halt with honest statuses) + re-verification
-of the deferred re-sync (task 4.2).
-
 ### Drill round 1b (deferred re-sync, image `0dd24750`) — 2027-01-01
 
 - 17:55:55 `docker stop locast` (nginx 502) — outage ~49 s.
@@ -132,8 +127,25 @@ of the deferred re-sync (task 4.2).
   boundary skip, `refresh()` fired `refreshQueue` → panel updated.
 - Fix: `exitOfflineMode` dispatches `refreshQueue` at recovery (htmx
   unblocked; panel refreshes, playback untouched). Test case 9 asserts
-  the event with earlier events cleared. (Fix verified by unit tests;
-  live check folded into the final drill pass.)
+  the event with earlier events cleared.
 - **User-confirmed**: (1) the current track played correctly through
   recovery — no rip; (2) the server queue resumed at the boundary skip.
   Deferred re-sync verified live.
+
+### Drill round 2 (toggle OFF — classic halt) — 2027-01-01, image `f5431b1a`
+
+- Panel-fix live check (same pass): stop 18:06:53, start 18:07:28
+  (outage ~35 s) — at recovery the Up next list updated immediately and
+  the current track kept playing: user-confirmed ("list changed, track
+  playing normally"). Panel fix verified live.
+- Toggle flipped OFF, stop 18:08:37 (nginx 502): the PWA did NOT enter
+  fallback — user-observed status `Queue unavailable: queue fetch
+  failed (502)` — the honest classic halt, exactly as specced: the
+  fallback never masks a server fault while disabled.
+- Server restarted after the check (18:09:17, healthz 2.9 ms); toggle
+  restored ON by the user.
+
+### Remaining
+
+None — all drill clauses verified (round 1: fallback + flush; round 1b:
+deferred re-sync + panel; round 2: toggle-off observability).
