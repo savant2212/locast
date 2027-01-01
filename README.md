@@ -218,6 +218,16 @@ both lists accept multiple entries). If a build ever mismatches, the app
 logs the stamped facet (`enroll: clientDataJSON origin: …`) so the gap is
 one log line, not a hunt.
 
+**Hashes to be configured (as of 2027-01-02)** — one entry per trusted
+signing key, in both representations:
+
+| Signing key | `locast.toml` → `webauthn.native_origins` | `assetlinks.json` → `sha256_cert_fingerprints` |
+|---|---|---|
+| Build-Mac debug keystore (`~/.android/debug.keystore`; signs debug *and* release-typed builds) | `android:apk-key-hash:xDBtgkbZNoRja6W0HAEXfZ3x4AKEo-gssOXY7zaupb8` | `C4:30:6D:82:46:D9:36:84:63:6B:A5:B4:1C:01:17:7D:9D:F1:E0:02:84:A3:E8:2C:B0:E5:D8:EF:36:AE:A5:BF` |
+
+Every additional trusted key (release key, alternate channel) adds one
+row here and one entry to each list; nothing else changes.
+
 ## Admin web view (dedupe review + catalog + bad metadata)
 
 The authenticated minimal admin web view (design.md Decision 10) lives at
