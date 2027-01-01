@@ -418,3 +418,32 @@ mount timeout instead of minutes. Test: flip without side facts;
 tunnel still down (early marking fires within ~1 min → skip lands on a
 cached track → cached playback serves), then tunnel-on recovery (Ok
 transition + scan/fill resume) — then close.
+
+### Drill round 4b (same image): enumeration-only marking lags; the 503s are the better signal
+
+Re-verification exposed the limit of the walk-enumeration trigger: ~2
+min after the cut, **no enumeration error had occurred** — the clean
+scan minutes earlier had repopulated the CIFS attribute/directory
+cache, and directory ops kept succeeding from it while data ops were
+dead. Root stayed Unknown → planning unrestricted → the user kept
+skipping through unplayable picks (containment itself stayed perfect:
+healthz 1.6 ms, workers idle, 0 restarts).
+
+**Fix (`2e84bff`)** — the reachability failures themselves are the
+fast, reliable signal:
+- Serve path + `resolve_source` mark the root degraded when the bounded
+  stat **times out or IO-errors** (mount pathology). Discriminator:
+  ENOENT (genuinely deleted file) = plain 503, no marking — the test
+  suite caught the first version of this getting it wrong (deleted
+  files would have degraded whole roots; `degraded_root_plans_from_the_
+  cached_set` failed on exactly that). Prewarm runs on every queue GET,
+  so the first poll after an outage marks without waiting for playback.
+- `on_skip` ordering: degraded roots replan **before** the head is
+  promoted — the old order carried a stale unplayable upcoming into
+  now-playing even though the refill was about to evict it.
+- `mark_root_degraded_now` logs the transition only on an actual flip
+  (no spam under skip storms); walk-end `record_root_health` still owns
+  persistence, timestamps, and recovery.
+
+`cargo test` 223/0. Re-verification pending: push → redeploy → tunnel
+down → first skip/queue-poll marks → next skip lands on a cached track.
