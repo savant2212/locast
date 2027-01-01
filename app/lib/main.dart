@@ -5,6 +5,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'src/auth/passkey_provider.dart';
 import 'src/config/endpoint.dart';
 import 'src/net/locast_client.dart';
 import 'src/net/session_store.dart';
@@ -44,6 +45,19 @@ class _AppRootState extends State<AppRoot> {
   void initState() {
     super.initState();
     _load();
+    _authAvailability();
+  }
+
+  /// Drill observability for task 2.1: the provider-availability path on
+  /// the real device (spec scenario "Passkey provider unavailable" is the
+  /// false branch).
+  Future<void> _authAvailability() async {
+    try {
+      final available = await MethodChannelPasskeyProvider().isAvailable();
+      debugPrint('passkey provider available: $available');
+    } catch (err) {
+      debugPrint('passkey provider check failed: $err');
+    }
   }
 
   Future<void> _load() async {

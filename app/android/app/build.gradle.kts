@@ -47,6 +47,19 @@ kotlin {
     }
 }
 
+dependencies {
+    // Passkey adapter #1 (android-app design D3): the GMS Credential
+    // Manager backport. This is the only module allowed to pull in
+    // Google Play services; a GMS-less device gets the spec'd
+    // "authentication unavailable" state instead of a crash.
+    implementation("androidx.credentials:credentials:1.7.0-alpha03")
+    implementation("androidx.credentials:credentials-play-services-auth:1.7.0-alpha03")
+    // Compile-visible GMS presence check for the adapter's availability
+    // path (GoogleApiAvailability); the adapter file is the only importer.
+    implementation("com.google.android.gms:play-services-base:18.5.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+}
+
 flutter {
     source = "../.."
 }

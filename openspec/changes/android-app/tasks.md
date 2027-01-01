@@ -7,7 +7,7 @@
 
 ## 2. Passkey auth
 
-- [ ] 2.1 Kotlin auth channel over Credential Manager (`androidx.credentials` + `credentials-play-services-auth`) behind a passkey-provider interface (register / login / availability); GMS-absent → the spec'd "authentication unavailable" state; dependency audit keeps `com.google.android.gms` out of non-auth modules. Gate: provider-interface contract tests in Dart; device check of the availability path.
+- [x] 2.1 Kotlin auth channel over Credential Manager (`androidx.credentials` + `credentials-play-services-auth`) behind a passkey-provider interface (register / login / availability); GMS-absent → the spec'd "authentication unavailable" state; dependency audit keeps `com.google.android.gms` out of non-auth modules. Gate: provider-interface contract tests in Dart; device check of the availability path.
 - [ ] 2.2 Enrollment: admin token → platform passkey-creation ceremony → server verify (standard `webauthn-rs` contract; `ts/webauthn.ts` payload reference) → session + remembered login. Gate: device drill — enroll a fresh passkey on the test device; session established; server unchanged.
 - [ ] 2.3 Login + logout: remembered-login zero-typing assertion, session termination, indistinguishable failure errors per the user-auth baseline. Gate: device drill — zero-typing login on the enrolled device; the failure path reveals nothing about which case occurred.
 

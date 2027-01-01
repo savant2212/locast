@@ -100,3 +100,45 @@ Device drill (moto g(9) plus, ZY227PH7N7):
   the Flutter surface after input interaction on this device (the same
   build captured fine before interaction); drill state was verified
   via prefs + logcat instead. Device quirk, not an app fault.
+
+## 2.1 — Passkey provider interface + Kotlin Credential Manager channel (2027-01-01)
+
+Implementation:
+
+- `lib/src/auth/passkey_provider.dart`: `PasskeyProvider` contract
+  (isAvailable / create / get), `PasskeyCeremonyException` with
+  cancelled / unavailable / failed kinds mapped from channel error
+  codes, `MethodChannelPasskeyProvider` (adapter #1), and pure option
+  shaping (`shapeLoginOptions` injects `rpId`, `shapeCreateOptions`
+  injects `rp.id` — browsers derive the relying party from the page
+  origin, a native app must state the endpoint host).
+- `PasskeyChannel.kt` (Kotlin, adapter): MethodChannel over
+  `androidx.credentials` — create via `CreatePublicKeyCredentialRequest`
+  → `CreatePublicKeyCredentialResponse.registrationResponseJson`,
+  assertion via `GetPublicKeyCredentialOption` →
+  `PublicKeyCredential.authenticationResponseJson` (both are the
+  WebAuthn payload JSON the server's webauthn-rs verify consumes;
+  ts/auth.ts / ts/enroll.ts wire format). Availability: GMS presence
+  below API 34 (`GoogleApiAvailability`), platform Credential Manager
+  from 34. Ceremony exceptions mapped to channel error kinds.
+- `MainActivity.kt`: channel registration + coroutine scope lifecycle.
+- Gradle: `androidx.credentials:credentials` +
+  `credentials-play-services-auth` 1.7.0-alpha03 (Google's documented
+  pair), `kotlinx-coroutines-android`, `play-services-base` (compile-
+  visible GMS presence check).
+- API names grounded against the actual AAR (`javap` on the Gradle
+  cache): first guess (`attestationResponseJson` on PublicKeyCredential)
+  was wrong — the create side carries `registrationResponseJson` on
+  `CreatePublicKeyCredentialResponse`; compiler + jar inspection fixed
+  it in one iteration.
+
+Gates:
+
+- `flutter analyze` clean; `flutter test` **15/15** (option shaping ×3,
+  failure-code mapping ×1, plus the 1.2 suite).
+- Device check (moto g(9) plus): logcat `passkey provider available:
+  true` — the GMS-backport availability path on the API 30 baseline
+  device; probe still HTTP 200 (no regression).
+- GMS isolation audit: zero `com.google.android.gms` / `GoogleApi`
+  references in `lib/` + `test/`; the only Kotlin importer is
+  `PasskeyChannel.kt` (the adapter), per design D3.
