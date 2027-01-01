@@ -19,7 +19,7 @@
 
 ## 4. Native cache
 
-- [ ] 4.1 File cache on app-specific storage keyed by (endpoint, user): prefetch next-5 upcoming at selected quality within cap; pin/unpin; per-device cap setting (default 250 MB) with pin-respecting eviction (unpinned oldest first; pinned kept except under platform pressure); quality upgrade without downgrade; port the `offlineSelectionOrder` pure logic to Dart. Gate: dart tests for selection/eviction/upgrade; device drill — cache fills within cap, a pinned track survives eviction pressure, a cached track plays with the server unreachable.
+- [x] 4.1 File cache on app-specific storage keyed by (endpoint, user): prefetch next-5 upcoming at selected quality within cap; pin/unpin; per-device cap setting (default 250 MB) with pin-respecting eviction (unpinned oldest first; pinned kept except under platform pressure); quality upgrade without downgrade; port the `offlineSelectionOrder` pure logic to Dart. Gate: dart tests for selection/eviction/upgrade; device drill — cache fills within cap, a pinned track survives eviction pressure, a cached track plays with the server unreachable. *(Drill 2027-01-02 on A142 against the VPS: prefetch filled 5 upcoming @ 256kbps with metadata; pin via UI; planted 423MB > cap → unpinned stale evicted first, pinned kept; wifi+data off → prev-detour played a cached track from file with cached-record metadata. Upgrade-without-downgrade unit-proven; device cache all ≥ floor so the pass correctly no-ops.)*
 
 ## 5. Resilient fallback
 

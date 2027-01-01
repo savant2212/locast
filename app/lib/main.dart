@@ -5,6 +5,7 @@
 
 import 'package:audio_service/audio_service.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -13,11 +14,13 @@ import 'src/auth/passkey_provider.dart';
 import 'src/config/endpoint.dart';
 import 'src/net/locast_client.dart';
 import 'src/net/session_store.dart';
+import 'src/playback/audio_cache.dart';
 import 'src/playback/audio_handler.dart';
 import 'src/playback/engine.dart';
 import 'src/playback/feedback.dart';
 import 'src/playback/history.dart';
 import 'src/playback/live.dart';
+import 'src/playback/prefetch.dart';
 import 'src/ui/auth_screen.dart';
 
 Future<void> main() async {
@@ -327,6 +330,8 @@ class _HomeScreenState extends State<HomeScreen> {
   PlayerEngine? _engine;
   StreamProber? _prober;
   LocastClient? _client;
+  AudioCache? _cache;
+  PrefetchDriver? _prefetcher;
 
   @override
   void initState() {
@@ -341,18 +346,44 @@ class _HomeScreenState extends State<HomeScreen> {
     final store = SessionStore(kv);
     final client = LocastClient(widget.endpoint, store);
     final prober = StreamProber(widget.endpoint, store, kv);
+    final api = LocastQueueApi(client);
+    // Task 4.1: the cache is keyed by (endpoint, user) on
+    // app-specific storage; prefetch downloads the next 5 upcoming at
+    // the selected quality, best-effort.
+    final support = await getApplicationSupportDirectory();
+    final cache =
+        AudioCache.create(support, widget.endpoint.baseUrl, widget.user.userId);
+    final prefetcher = PrefetchDriver(
+      cache: cache,
+      download: (trackId, quality) =>
+          client.downloadUri(streamUri(widget.endpoint, trackId, quality)),
+      fetchMeta: (trackId) async {
+        final detail = await api.trackMeta(trackId);
+        return detail == null
+            ? null
+            : (
+                title: detail.title,
+                artist: detail.artist,
+                album: detail.album,
+              );
+      },
+    );
     final engine = PlayerEngine(
-      api: LocastQueueApi(client),
+      api: api,
       audio: widget.handler,
       pending: PendingFeedbackStore(kv),
       history: PlayHistory.load(kv),
       prober: prober,
+      cache: cache,
+      prefetcher: prefetcher,
     );
     widget.handler.attach(engine);
     setState(() {
       _engine = engine;
       _prober = prober;
       _client = client;
+      _cache = cache;
+      _prefetcher = prefetcher;
     });
     // API 33+ hides the foreground service's notification without the
     // runtime permission; playback itself does not depend on it.
@@ -382,6 +413,16 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (err) {
       debugPrint('playback: $err');
     }
+  }
+
+  Future<void> _showCachePanel() async {
+    final cache = _cache;
+    if (cache == null) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _CacheSheet(cache: cache, quotaHit: _prefetcher?.quotaHit == true),
+    );
   }
 
   @override
@@ -492,6 +533,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 if (engine.status.isNotEmpty) Text(engine.status),
                 const SizedBox(height: 8),
                 Text('Queue depth: ${engine.queueDepth}'),
+                TextButton(
+                  onPressed: _showCachePanel,
+                  child: const Text('Offline cache'),
+                ),
                 const Spacer(),
                 Align(
                   alignment: Alignment.centerRight,
@@ -507,4 +552,149 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
   }
+}
+
+/// Task 4.1 cache panel: what is cached (pin/unpin per track), the
+/// per-device cap setting, and the honest storage warnings (Decision 7:
+/// pinned tracks are never evicted — over-cap pinned state asks the
+/// user to unpin).
+class _CacheSheet extends StatefulWidget {
+  final AudioCache cache;
+  final bool quotaHit;
+
+  const _CacheSheet({required this.cache, required this.quotaHit});
+
+  @override
+  State<_CacheSheet> createState() => _CacheSheetState();
+}
+
+class _CacheSheetState extends State<_CacheSheet> {
+  late Future<_CacheSnapshot> _snapshot = _load();
+  late final TextEditingController _capController =
+      TextEditingController(text: '');
+
+  Future<_CacheSnapshot> _load() async {
+    final records = await widget.cache.listCached();
+    final capMb = await widget.cache.getCapMb();
+    final overCap = await widget.cache.pinnedOverCap();
+    return _CacheSnapshot(records, capMb, overCap);
+  }
+
+  @override
+  void dispose() {
+    _capController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _applyCap() async {
+    final mb = int.tryParse(_capController.text);
+    if (mb == null) return;
+    await widget.cache.setCapMb(mb);
+    setState(() => _snapshot = _load());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(
+        left: 24,
+        right: 24,
+        top: 24,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 24,
+      ),
+      child: FutureBuilder<_CacheSnapshot>(
+        future: _snapshot,
+        builder: (context, snap) {
+          if (!snap.hasData) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          final data = snap.data!;
+          final totalMb = data.records.fold<int>(
+                  0, (sum, r) => sum + r.size) /
+              (1024 * 1024);
+          _capController.text = '${data.capMb}';
+          return SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('Offline cache',
+                    style: Theme.of(context).textTheme.titleLarge),
+                const SizedBox(height: 8),
+                Text('${totalMb.toStringAsFixed(1)} MB of '
+                    '${data.capMb} MB cap'),
+                if (widget.quotaHit) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    'Device storage critically low — free space or unpin '
+                    'tracks to continue caching.',
+                    style: TextStyle(color: Theme.of(context).colorScheme.error),
+                  ),
+                ],
+                if (data.pinnedOverCap) ...[
+                  const SizedBox(height: 8),
+                  Text('Pinned tracks exceed the cap — unpin to reclaim '
+                      'space (pinned tracks are never evicted).'),
+                ],
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _capController,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Cache cap (MB)',
+                          helperText: '100–2000, default 250',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    FilledButton(
+                      onPressed: _applyCap,
+                      child: const Text('Set'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                if (data.records.isEmpty)
+                  const Text('Nothing cached yet — upcoming tracks are '
+                      'prefetched automatically.')
+                else
+                  for (final rec in data.records)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(rec.title ?? rec.trackId),
+                      subtitle: Text(rec.artist == null
+                          ? '${rec.quality}kbps · '
+                              '${(rec.size / (1024 * 1024)).toStringAsFixed(1)} MB'
+                          : '${rec.artist} · ${rec.quality}kbps · '
+                              '${(rec.size / (1024 * 1024)).toStringAsFixed(1)} MB'),
+                      trailing: IconButton(
+                        icon: Icon(rec.pinned
+                            ? Icons.push_pin
+                            : Icons.push_pin_outlined),
+                        tooltip: rec.pinned ? 'Unpin' : 'Pin',
+                        onPressed: () async {
+                          await widget.cache.pin(rec.trackId, !rec.pinned);
+                          if (!mounted) return;
+                          setState(() => _snapshot = _load());
+                        },
+                      ),
+                    ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _CacheSnapshot {
+  final List<CacheRecord> records;
+  final int capMb;
+  final bool pinnedOverCap;
+
+  const _CacheSnapshot(this.records, this.capMb, this.pinnedOverCap);
 }

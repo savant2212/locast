@@ -16,8 +16,10 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../net/locast_client.dart';
+import 'audio_cache.dart';
 import 'feedback.dart';
 import 'history.dart';
+import 'prefetch.dart';
 import 'quality.dart';
 
 /// One upcoming queue entry (ts/player.ts `UpcomingItem`).
@@ -115,6 +117,11 @@ abstract interface class QueueApi {
 /// moves this behind `audio_service`); tests drive it directly.
 abstract interface class AudioBackend {
   Future<void> playUrl(String url);
+
+  /// Play a cached file (task 4.1 cache-first path; the stream surface
+  /// is not involved).
+  Future<void> playFile(String path);
+
   Future<void> pause();
   Future<void> resume();
   Future<void> seekTo(int positionMs);
@@ -160,6 +167,12 @@ class PlayerEngine extends ChangeNotifier {
   final PlayHistory history;
   final ThroughputProber? prober;
 
+  /// Task 4.1 cache: cache-first playback, the durable flag/plays
+  /// mirror, the queue mirror and prefetch scheduling. Null keeps the
+  /// engine online-only (3.1 tests).
+  final AudioCache? cache;
+  final PrefetchDriver? prefetcher;
+
   CurrentTrack? current;
   TrackDetail? meta;
   String status = '';
@@ -167,8 +180,8 @@ class PlayerEngine extends ChangeNotifier {
   bool disliked = false;
   int queueDepth = 0;
 
-  /// Per-track feedback flags for the session (the durable mirror lands
-  /// with the task 4.1 cache).
+  /// Per-track feedback flags for the session; the durable mirror
+  /// (task 4.1 cache) wins on load, this map is the no-cache fallback.
   final Map<String, ({bool liked, bool disliked})> _flags = {};
 
   /// `pickReason` continuity: the queue API only carries reason sets on
@@ -187,6 +200,8 @@ class PlayerEngine extends ChangeNotifier {
     required this.pending,
     required this.history,
     this.prober,
+    this.cache,
+    this.prefetcher,
   }) {
     audio.onEnded = onEnded;
     audio.onStateChanged = () => notifyListeners();
@@ -219,6 +234,7 @@ class PlayerEngine extends ChangeNotifier {
       knownReasons[item.trackId] = item.pickReason;
     }
     queueDepth = q.queueDepth;
+    _mirrorAndPrefetch(q);
     final np = q.nowPlaying;
     if (np == null) {
       if (current != null) stopPlayback();
@@ -233,6 +249,40 @@ class PlayerEngine extends ChangeNotifier {
     await loadTrack(np, knownReasons[np] ?? const []);
   }
 
+  /// Task 4.1: mirror the queue for offline selection and schedule the
+  /// best-effort prefetch of the next 5 upcoming — playback never
+  /// waits; a newer fetch supersedes an in-flight batch (generation
+  /// guard inside the driver).
+  void _mirrorAndPrefetch(QueueResponse q) {
+    final c = cache;
+    if (c == null) return;
+    _cacheBestEffort(
+      () => c.saveQueueMirror(
+          q.nowPlaying,
+          q.upcoming
+              .map((i) => MirrorItem(i.trackId, i.pickReason))
+              .toList()),
+      'queue mirror',
+    );
+    final p = prefetcher;
+    if (p != null) {
+      _cacheBestEffort(
+        () => p.schedule(
+            q.upcoming
+                .map((i) => (trackId: i.trackId, pickReason: i.pickReason))
+                .toList(),
+            measuredBps),
+        'prefetch',
+      );
+    }
+  }
+
+  void _cacheBestEffort(Future<void> Function() op, String label) {
+    unawaited(op().catchError((Object err) {
+      debugPrint('cache: $label failed: $err');
+    }));
+  }
+
   Future<void> loadTrack(
     String trackId,
     List<String> pickReason, {
@@ -242,15 +292,51 @@ class PlayerEngine extends ChangeNotifier {
     // Queue-driven loads extend the history the previoustrack rule
     // walks; detours (playing a history item) do not.
     if (!detour) history.push(trackId);
-    final flag = _flags[trackId];
+    final c = cache;
+    // Flags: the durable mirror (task 4.1) wins over the session map.
+    final cachedFlag = c != null ? await c.getFlag(trackId) : null;
+    final flag = cachedFlag ?? _flags[trackId];
     liked = flag?.liked ?? false;
     disliked = flag?.disliked ?? false;
+    if (!detour && c != null) {
+      _cacheBestEffort(() => c.recordPlay(trackId), 'recordPlay');
+    }
     try {
       meta = await api.trackMeta(trackId);
     } catch (_) {
-      meta = null; // metadata is best-effort
+      meta = null;
+    }
+    if (meta == null && c != null) {
+      // Offline, the cached record's metadata stands in (the API
+      // adapter returns null on unreachable, so this covers both the
+      // null and the throw path; no MB data → no artwork offline).
+      final rec = await c.meta(trackId);
+      meta = rec == null
+          ? null
+          : TrackDetail(
+              trackId: trackId,
+              title: rec.title,
+              artist: rec.artist,
+              album: rec.album,
+            );
     }
     notifyListeners();
+    // Cache-first (Decision 7 / spec): a cached track plays from the
+    // file — no stream fetch, no probe — so playback survives with the
+    // server unreachable.
+    final cachedPath = c != null ? await c.cachedFilePath(trackId) : null;
+    if (cachedPath != null) {
+      debugPrint('playback: load $trackId from cache');
+      try {
+        await audio.playFile(cachedPath);
+        status = '';
+        _cacheBestEffort(() => c!.touch(trackId), 'touch');
+      } catch (err) {
+        status = 'Playback failed: $err';
+      }
+      notifyListeners();
+      return;
+    }
     // Stream at the quality selected from measured throughput; probe
     // measures the head of the same URL/quality (Decision 5).
     final quality = selectQuality(measuredBps);
@@ -377,6 +463,18 @@ class PlayerEngine extends ChangeNotifier {
     }
     applyLocal(next);
     persist(cur.trackId, next);
+    // Durable flag mirror (task 4.1): awaited so the session state and
+    // the cache never diverge on a failed write.
+    final c = cache;
+    if (c != null) {
+      try {
+        await (isLike
+            ? c.setFlag(cur.trackId, liked: next)
+            : c.setFlag(cur.trackId, disliked: next));
+      } catch (err) {
+        debugPrint('cache: setFlag failed: $err');
+      }
+    }
     status = next ? onStatus : offStatus;
     notifyListeners();
   }

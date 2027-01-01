@@ -176,6 +176,15 @@ class LocastAudioHandler extends BaseAudioHandler implements AudioBackend {
   }
 
   @override
+  Future<void> playFile(String path) async {
+    await _player.setFilePath(path);
+    await _player.play();
+    policy.reset();
+    _syncMediaItem();
+    _syncState();
+  }
+
+  @override
   Future<void> pause() async {
     await _player.pause();
     _syncState();

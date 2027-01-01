@@ -6,6 +6,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import '../config/endpoint.dart';
 import 'session_store.dart';
@@ -132,6 +133,24 @@ class LocastClient {
         sessions.saveSession(endpoint, parsed.value!);
       }
     }
+  }
+
+  /// Whole-file GET with the session cookie (task 4.1 prefetch): the
+  /// stream surface answers 200 with the full transcoded body.
+  Future<Uint8List> downloadUri(Uri uri) async {
+    final response = await _send(() => _http.getUrl(uri));
+    if (response.statusCode != 200) {
+      throw LocastException(
+        LocastErrorKind.server,
+        'download failed (${response.statusCode})',
+        status: response.statusCode,
+      );
+    }
+    final builder = BytesBuilder();
+    await for (final chunk in response) {
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
   }
 
   /// `GET /healthz` — reachability without auth. Throws [LocastException]

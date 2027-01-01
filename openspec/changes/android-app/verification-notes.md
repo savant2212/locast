@@ -407,3 +407,100 @@ Device-2 quirks (recorded, not blocking): `input keyevent 128`
 (KEYCODE_MEDIA_PAUSE) is not routed by this OEM's injection (126
 PLAY_PAUSE and 87/88 next/previous are); uiautomator dumps can come
 back empty for a few seconds right after unlock.
+
+## 4.1 — Offline file cache (2027-01-02)
+
+Implementation:
+
+- `cache_policy.dart`: the pure D5 port, 1:1 from ts/cache.ts —
+  clamp bounds (100–2000, default 250), `evictionOrder` (pinned never
+  candidates; stale prefetched oldest-`lastUsed` first, then upcoming
+  tail-first with oldest-used tie-break), `planEviction` (prefix until
+  under cap; under-delivers when only pinned remain), `needsUpgrade`
+  (upcoming below the 192 floor only), `offlineSelectionOrder` (pinned
+  LRU → queue-mirror order → liked / not-recently-played; exclude
+  dropped when others remain, kept when alone).
+- `audio_cache.dart`: whole-file blobs on app-specific storage, keyed
+  **(endpoint, user)** — `files/cache/<endpointKey>/users/<userId>/`
+  with records.json (metadata + cap accounting), blobs/, queue mirror,
+  flags, plays; cap lives at the endpoint level (device+endpoint
+  setting). Atomic writes everywhere (temp+rename — a failed write
+  never removes the existing track, the native `put` parity). Write-path
+  enforcement: a disk-full `FileSystemException` evicts unpinned,
+  retries once, then returns `quota` (distinct "device storage
+  critically low" state — never a silent failure); proactive enforcement
+  after every successful write; `pinnedOverCap` for the warn-and-unpin
+  path. `loadQueueMirror` returns null when absent (ts parity — the
+  drill caught the first port always returning an empty mirror).
+- `prefetch.dart`: generation-guarded batch — next 5 upcoming at the
+  client-selected quality, already-cached skipped, per-track
+  best-effort (playback never waits), upgrade pass after the batch
+  (raise upcoming < 192 to the floor, gated on measured traffic,
+  never downgrade, existing track kept on failure/quota).
+- Engine wiring: cache-first `loadTrack` (cached track → `playFile` +
+  touch, no stream/probe); `recordPlay` on non-detour loads; like/dislike
+  write through to the durable flag mirror (awaited) and the mirror wins
+  on load; queue mirror + prefetch scheduled on every successful
+  refresh; metadata fallback from the cached record when the API
+  returns null *or* throws (the drill caught that the adapter swallows
+  `LocastException` into null, so a catch-only fallback never fired).
+- `AudioBackend.playFile` (just_audio `setFilePath`),
+  `LocastClient.downloadUri` (cookie-carrying whole-file GET), cache
+  panel UI (per-track pin/unpin, cap setting, quota + pinned-over-cap
+  warnings). `path_provider` note: 2.3.2 maps
+  `getApplicationSupportDirectory()` to `filesDir` on Android.
+
+Gates:
+
+- `flutter analyze`: no issues; `flutter test`: **87/87** (45 + 9 from
+  3.1/3.2, plus 33 new: policy orderings/plans/eligibility/selection,
+  store put/replace/pin/touch/evict/cap/mirror/flags/plays/keying,
+  engine cache-first vs stream + offline meta fallback (null and throw
+  paths) + flag durability + recordPlay detour exclusion + mirror
+  refresh, prefetch next-5/skip-cached/generation-guard/upgrade/scarce-
+  traffic).
+- Device drill (A142 against the VPS):
+  - Prefetch filled the next 5 upcoming at 256 kbps with catalog
+    metadata + pickReason (records.json + blobs inspected via
+    `run-as`); the cache kept growing during the drill (final panel:
+    90.4 MB of 250 MB cap).
+  - Cache-first playback witnessed live twice ("load <id> from cache"):
+    cached heads play from file with no stream fetch.
+  - Pin via the panel UI → records.json `pinned: true`, "Unpin" state
+    rendered.
+  - Eviction pressure: three stale 120 MB records planted (423 MB
+    total > cap) → the next prefetch write evicted the two oldest
+    (plan stops once under cap), **the pinned track survived**, records
+    and blobs stayed consistent. (Planting technique recorded: the cap
+    floor is 100 MB, so organic over-cap growth is impractical on a
+    ~8 MB/track catalog; the policy itself is unit-proven.)
+  - **Server unreachable**: wifi + mobile data disabled → prev-detour
+    loaded the cached "From Here To Eternity" **from file** (position
+    0:05 → 0:12 advancing offline) with the **cached record's
+    metadata** in UI and MediaSession (title/artist/album — the
+    Auto/offline surface stays honest without the server).
+  - Quality upgrade without downgrade: unit-proven (upcoming < 192
+    raised to the floor; scarce traffic leaves tracks as-is); on the
+    device every cached record was already ≥ the floor (256), so the
+    pass correctly no-opped.
+
+Drill findings / device quirks (recorded, not blocking):
+
+- This OEM's logcat main buffer is 256 KiB and churns in seconds (MTK
+  app-state spam) — `logcat -G 16M` is required for post-hoc
+  observation; live captures are the fallback.
+- USB dropped twice during the drill session; the app process was
+  replaced once mid-drill with unknown cause (device load average 27;
+  no crash trace survived) — playback/service recovered on its own.
+- Screen auto-locks with a PIN keyguard between batches (`wm
+  dismiss-keyguard` does not bypass it); `screen_off_timeout` raised
+  for the drill.
+- Status-line changes shift control-row coordinates — taps must be
+  re-aimed after every layout change (seen repeatedly tonight).
+- A prefetch download attempted right after a wifi/data toggle failed
+  silently (VPN re-establishment window) — the driver's best-effort
+  skip is by design; the next refresh succeeded.
+- Observation for 5.1: skipping *during a previoustrack detour* sends
+  feedback for the detour track (not in the server queue); the head
+  then reloads on the next refresh. Out of 4.1 scope — the fallback
+  task should decide the intended semantics.

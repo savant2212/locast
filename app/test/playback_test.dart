@@ -52,6 +52,7 @@ class FakeApi implements QueueApi {
 
 class FakeAudio implements AudioBackend {
   final played = <String>[];
+  final files = <String>[];
   final seeks = <int>[];
   int pauses = 0;
   int resumes = 0;
@@ -65,6 +66,12 @@ class FakeAudio implements AudioBackend {
   @override
   Future<void> playUrl(String url) async {
     played.add(url);
+    _playing = true;
+  }
+
+  @override
+  Future<void> playFile(String path) async {
+    files.add(path);
     _playing = true;
   }
 
