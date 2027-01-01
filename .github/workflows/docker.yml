@@ -28,6 +28,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # Fetch the triggering ref, not the raw sha: sha fetches failed on
+          # this repo's first runs ("couldn't find remote ref <sha>", run
+          # 53061687121 both attempts). Branch/tag refs fetch reliably and
+          # their tip is the event's commit.
+          ref: ${{ github.ref }}
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
