@@ -142,3 +142,31 @@ handed to the user (sudo password required — not runnable by the agent).
 - 5.1 (stream serving) / 5.2 (outage contract) — need the library mount
   (user: "library will be mounted later"). Everything else in 5.1 is
   verified (start non-root, healthz/readyz, root readable, egress HTTPS).
+
+## nginx + TLS completion (2027-01-01)
+
+- First attempt (`certbot --nginx` plugin) 404'd the challenge: the
+  plugin's temporary config wasn't in effect; the request fell through
+  `location /` to the locast proxy (which 404s unknown routes — its
+  `not found` text/plain matches the CA's report).
+- Switched to **webroot — the house pattern** (all 12 other savant.so
+  renewals use `authenticator = webroot`). Staged vhost updated with a
+  permanent `location /.well-known/acme-challenge/ { root
+  /opt/locast/acme; }` — `root`+URI semantics matches certbot's
+  `<webroot>/.well-known/acme-challenge/<token>` placement exactly.
+- Second attempt (webroot) also 404'd: nginx was still running the old
+  vhost when certbot ran (the reload landed after it). After the reload,
+  verified piece by piece: local v4/v6 loopback 200 on the nested path;
+  external IPv4 200 (`curl -v`: connects 194.67.223.64, directly
+  assigned on ens3/20 — no NAT); hairpin via public IP 200; AAAA
+  2a0a:9300:d2::4c is the VPS's own address (`ip -6 addr`); `[::]:80`
+  listener; v6 loopback 200. (An intermediate "external 404" was a test
+  race — the probe fired before the file existed.)
+- User ran `certonly --webroot` + `certbot --nginx` (443 + redirect) +
+  reload. Final state verified: `https://locast.savant.so/` 200 (4706 B
+  shell), cert CN=locast.savant.so (Let's Encrypt, expires 2027-04-01),
+  http 301 → https, renewal recorded `authenticator = webroot`
+  (deterministic; challenge location survives the --nginx rewrite),
+  container healthy, `/healthz` 200 behind TLS.
+- DNS: locast.savant.so has A 194.67.223.64 + AAAA 2a0a:9300:d2::4c —
+  both this VPS.
