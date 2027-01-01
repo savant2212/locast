@@ -63,6 +63,14 @@ use tokio_util::io::ReaderStream;
 use crate::dedupe::{self, SourceInfo};
 use crate::session::AuthUser;
 
+/// Bound on source-reachability stats (task-5.2 drill round 3): a
+/// cache-miss serve or pre-warm resolution must not wait longer than this
+/// on a possibly-dead mount before treating the source as unreachable.
+/// The CIFS soft timeout alone can park a stat for minutes; a retryable
+/// 503 has to fail fast enough for the player to react, and the blocking
+/// pool must not accumulate one parked stat per queue poll.
+pub const REACHABILITY_STAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1350,15 +1358,21 @@ async fn serve(
     // Miss: only a reachable source can produce an artifact. An unreachable
     // source is transient (library root offline) → retryable 503, never 404:
     // the track is known to the system, the source is just absent right now.
-    // The reachability stat runs via tokio::fs (blocking pool): a synchronous
-    // stat on a worker parks it in an uninterruptible mount wait and takes the
-    // whole request path down during an outage — the exact scenario this 503
-    // exists for. (Found by the task-5.2 outage drill on the VPS: the player's
-    // next-track request stalled both workers on the dead mount.)
-    let reachable = tokio::fs::metadata(&source.abs_path)
-        .await
-        .map(|m| m.is_file())
-        .unwrap_or(false);
+    // The reachability stat runs via tokio::fs (blocking pool), bounded by
+    // REACHABILITY_STAT_TIMEOUT: a synchronous stat on a worker parks it in
+    // an uninterruptible mount wait and takes the whole request path down
+    // during an outage (drill round 1), and an unbounded async stat parks
+    // *this request* for the mount's soft timeout — minutes — before the 503
+    // (round 3: the player appeared stuck on an unwarmed track). Fail fast,
+    // retryably; never hang.
+    let reachable = matches!(
+        tokio::time::timeout(
+            REACHABILITY_STAT_TIMEOUT,
+            tokio::fs::metadata(&source.abs_path),
+        )
+        .await,
+        Ok(Ok(meta)) if meta.is_file()
+    );
     if !reachable {
         return Err(StreamError::Unavailable(format!(
             "source unreachable for track {track_id}: {}",
