@@ -393,7 +393,7 @@ async fn cli_dispatch(cfg: &config::Config, args: &[String]) -> anyhow::Result<O
                 println!("{}", qr.to_debug_str('█', ' '));
             }
             let (token, _) = auth::issue_enrollment_token(&pool, &user_id).await?;
-            println!("passkey enrollment URL: {}", enrollment_url(cfg, &token));
+            print_enrollment_qr(&enrollment_url(cfg, &token));
             println!(
                 "bootstrap state: password+TOTP enrolled; passkey pending \
                  (admin web access enabled only after all three factors)"
@@ -535,7 +535,7 @@ async fn cli_dispatch(cfg: &config::Config, args: &[String]) -> anyhow::Result<O
             let user_id = auth::create_user(&pool, login, "user").await?;
             let (token, _) = auth::issue_enrollment_token(&pool, &user_id).await?;
             println!("created {login} ({user_id})");
-            println!("passkey enrollment URL: {}", enrollment_url(cfg, &token));
+            print_enrollment_qr(&enrollment_url(cfg, &token));
             true
         }
         (Some("user"), Some("disable")) | (Some("user"), Some("enable")) => {
@@ -555,7 +555,7 @@ async fn cli_dispatch(cfg: &config::Config, args: &[String]) -> anyhow::Result<O
                     .await?;
             let (user_id, ) = user.ok_or_else(|| anyhow::anyhow!("unknown login {login}"))?;
             let (token, _) = auth::issue_enrollment_token(&pool, &user_id).await?;
-            println!("passkey enrollment URL: {}", enrollment_url(cfg, &token));
+            print_enrollment_qr(&enrollment_url(cfg, &token));
             true
         }
         (Some("passkey"), Some("revoke")) => {
@@ -609,6 +609,16 @@ fn enrollment_url(cfg: &config::Config, token: &str) -> String {
         .cloned()
         .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
     format!("{origin}/enroll?token={token}")
+}
+
+/// Prints an enrollment URL together with a terminal QR code encoding the
+/// same URL (the same block rendering as the TOTP otpauth QR in bootstrap
+/// setup); stdout-pipeable to a paper printer.
+fn print_enrollment_qr(url: &str) {
+    println!("passkey enrollment URL: {url}");
+    if let Ok(qr) = qrcode::QrCode::new(url) {
+        println!("{}", qr.to_debug_str('█', ' '));
+    }
 }
 
 #[tokio::main]
