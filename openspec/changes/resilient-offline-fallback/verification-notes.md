@@ -132,6 +132,8 @@ of the deferred re-sync (task 4.2).
   boundary skip, `refresh()` fired `refreshQueue` → panel updated.
 - Fix: `exitOfflineMode` dispatches `refreshQueue` at recovery (htmx
   unblocked; panel refreshes, playback untouched). Test case 9 asserts
-  the event with earlier events cleared.
-- Pending user confirmation: the current track survived recovery without
-  a rip (the core deferred re-sync behavior).
+  the event with earlier events cleared. (Fix verified by unit tests;
+  live check folded into the final drill pass.)
+- **User-confirmed**: (1) the current track played correctly through
+  recovery — no rip; (2) the server queue resumed at the boundary skip.
+  Deferred re-sync verified live.
