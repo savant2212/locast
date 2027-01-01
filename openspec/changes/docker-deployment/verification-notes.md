@@ -499,3 +499,25 @@ scan) — the redeploy's own restart subsumes it. Re-verification on the
 redeployed image: cut → marking → skip-to-cached → restore → **Ok
 transition within one poll interval without content change** → queue
 refills → playback. Then 5.2 closes.
+
+### Micro-drill (cache-serve clause): dead-end confirmed live, fixed
+
+Redeployed (`6de6d388`), startup scan clean (`Unknown→Ok` at 15:26:46),
+queue refilled, playback confirmed (first-play latency = the designed
+on-demand transcode; artifact cached afterwards). Micro-drill for the
+cache-serve clause: cut → flip fired at 15:32:44 (`Ok→Degraded`,
+prewarm signal) → but 503s continued **after** the flip (23 total, same
+track retried 3× in 7 s) and the user confirmed: "queue was several
+times rearranged, but now is empty". Dead-end mechanism confirmed
+live: replans restricted to the cached set ran, the variety windows
+(recent-repeat picks, played-within-D-days, artist cooldowns) fed by
+normal usage of the taste-concentrated warmed tracks exhausted the
+restricted set → 0 picks → empty queue → player retrying stale picks.
+
+Fix (`1da8432`): `SelectionContext.degraded` relaxes the three variety
+gates in `eligible()` while degraded — playability and dislikes still
+apply. Test: exhaustion history over the whole cached set still yields
+picks (225/0). Re-verification on the next redeploy: cut → flip →
+queue re-plans from the cached set with nonzero picks → **a track
+plays from cache during the outage** → cache-serve clause evidenced
+live, 5.2 closes.
