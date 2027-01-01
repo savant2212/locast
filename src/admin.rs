@@ -1490,6 +1490,112 @@ pub async fn metadata_edit_handler(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Enrollment tokens in the admin web view (enrollment-qr design D7): the
+// issuance endpoint sits behind the same AdminUser extractor as the rest
+// of the admin surface (three-factor session). The QR renders server-side
+// as SVG from the qrcode module matrix — no image crate; the browser
+// displays it and rasterizes it for the clipboard.
+// ---------------------------------------------------------------------------
+
+/// SVG QR code for an enrollment URL (white quiet-zone background, dark
+/// modules, crisp edges). None when the URL cannot be encoded.
+pub fn qr_svg(url: &str) -> Option<String> {
+    let qr = qrcode::QrCode::new(url.as_bytes()).ok()?;
+    const QUIET: usize = 4;
+    let size = qr.width() + QUIET * 2;
+    let mut rects = String::new();
+    for y in 0..qr.width() {
+        for x in 0..qr.width() {
+            if qr[(x, y)] == qrcode::Color::Dark {
+                rects.push_str(&format!(
+                    "<rect x=\"{}\" y=\"{}\" width=\"1\" height=\"1\"/>",
+                    x + QUIET,
+                    y + QUIET
+                ));
+            }
+        }
+    }
+    Some(format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {size} {size}\" \
+         shape-rendering=\"crispEdges\"><rect width=\"{size}\" height=\"{size}\" \
+         fill=\"#ffffff\"/><g fill=\"#000000\">{rects}</g></svg>"
+    ))
+}
+
+#[derive(Template)]
+#[template(path = "admin_enrollment.html")]
+struct AdminEnrollmentPage;
+
+/// `GET /admin/enrollment` — enrollment token issuance form (admin web).
+pub async fn enrollment_page(_admin: AdminUser) -> Response {
+    match AdminEnrollmentPage.render() {
+        Ok(html) => no_store(Html(html).into_response()),
+        Err(err) => {
+            tracing::error!(%err, "admin enrollment page render failed");
+            internal_error()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct IssueEnrollmentBody {
+    pub login: String,
+}
+
+/// `POST /api/admin/enrollment/issue` — issue a single-use enrollment
+/// token for `login`; returns it with the enrollment URL and its SVG QR.
+pub async fn issue_enrollment_token(
+    State(state): State<crate::AppState>,
+    _admin: AdminUser,
+    Json(body): Json<IssueEnrollmentBody>,
+) -> Response {
+    let login = body.login.trim();
+    let user: Option<(String,)> =
+        match sqlx::query_as("SELECT id FROM users WHERE login = ?")
+            .bind(login)
+            .fetch_optional(&state.pool)
+            .await
+        {
+            Ok(row) => row,
+            Err(err) => {
+                tracing::error!(%err, "enrollment issuance lookup failed");
+                return internal_error();
+            }
+        };
+    let Some((user_id,)) = user else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("unknown login {login}") })),
+        )
+            .into_response();
+    };
+    match crate::auth::issue_enrollment_token(&state.pool, &user_id).await {
+        Ok((token, _)) => {
+            let url = crate::enrollment_url(&state.config, &token);
+            match qr_svg(&url) {
+                Some(svg) => (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "login": login,
+                        "url": url,
+                        "svg": svg,
+                    })),
+                )
+                    .into_response(),
+                None => {
+                    tracing::error!(url = %url, "enrollment QR rendering failed");
+                    internal_error()
+                }
+            }
+        }
+        Err(err) => {
+            tracing::error!(%err, "enrollment token issuance failed");
+            internal_error()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

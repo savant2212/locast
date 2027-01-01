@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Locast admin — enrollment tokens</title>
+  <link rel="stylesheet" href="/static/admin.css">
+</head>
+<body>
+  <main>
+    <h1>Locast admin</h1>
+    <nav>
+      <a href="/admin">Dedupe review</a> ·
+      <a href="/admin/catalog">Catalog</a> ·
+      <a href="/admin/metadata">Bad metadata</a> ·
+      <a href="/admin/enrollment">Enrollment tokens</a>
+    </nav>
+    <h2>Issue a passkey enrollment token</h2>
+    <form id="issue-form">
+      <label>Login <input id="login" name="login" required autocomplete="off"></label>
+      <button type="submit">Issue token</button>
+    </form>
+    <section id="result" hidden>
+      <p id="url-line"></p>
+      <img id="qr" alt="Enrollment QR code" width="320" height="320">
+      <p>
+        <button id="copy-image" type="button">Copy image</button>
+        <button id="copy-url" type="button">Copy URL</button>
+      </p>
+      <p id="status" class="hint"></p>
+    </section>
+    <footer>
+      <p class="hint">Tokens are single-use and expire; the QR encodes the enrollment URL of the
+      configured server. Account creation and disabling stay CLI-only (design.md Decision 10).</p>
+    </footer>
+  </main>
+  <script>
+    const form = document.getElementById('issue-form');
+    const result = document.getElementById('result');
+    const img = document.getElementById('qr');
+    const urlLine = document.getElementById('url-line');
+    const status = document.getElementById('status');
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      status.textContent = '';
+      const login = document.getElementById('login').value.trim();
+      const response = await fetch('/api/admin/enrollment/issue', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ login }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        status.textContent = data.error || `issuance failed (${response.status})`;
+        return;
+      }
+      urlLine.textContent = data.url;
+      img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(data.svg);
+      result.hidden = false;
+    });
+    document.getElementById('copy-url').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(urlLine.textContent);
+        status.textContent = 'Enrollment URL copied.';
+      } catch {
+        status.textContent = 'Clipboard unavailable — select the URL above and copy manually.';
+      }
+    });
+    document.getElementById('copy-image').addEventListener('click', async () => {
+      try {
+        // ClipboardItem accepts image/png broadly; rasterize the SVG via canvas.
+        const blob = await new Promise((resolve, reject) => {
+          const image = new Image();
+          image.onload = () => {
+            const canvas = document.createElement('canvas');
+            canvas.width = 512;
+            canvas.height = 512;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+            canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('rasterize failed'))), 'image/png');
+          };
+          image.onerror = () => reject(new Error('svg load failed'));
+          image.src = img.src;
+        });
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        status.textContent = 'QR image copied.';
+      } catch {
+        status.textContent = 'Image copy unavailable here — save the QR via right-click, or copy the URL.';
+      }
+    });
+  </script>
+</body>
+</html>

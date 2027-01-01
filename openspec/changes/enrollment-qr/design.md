@@ -26,6 +26,7 @@ Enrollment tokens travel as URLs (`{origin}/enroll?token=…`). The admin mints 
 4. **Read side: `mobile_scanner` + `permission_handler`.** Established Flutter camera/scan route; ML Kit barcode decoding is bundled in the APK (no runtime Google Play services dependency, keeping the GMS-portability constraint of design D3). CAMERA is requested at runtime (minSdk 30); denial → clear state, manual entry remains (spec scenario).
 5. **Print side: one helper, three call points.** Bootstrap setup, `user create`, and `token issue` all print the URL today; a single `print_enrollment_qr(&url)` helper keeps the rendering identical (and pipeable to a paper printer via stdout).
 6. **Parse logic is pure Dart** (`parseEnrollmentQr(raw, rpId)` → token / typed rejection) so the security-relevant checks (scheme, `/enroll` path, `token` param, host match) are unit-tested without a camera.
+7. **Admin-web minting (owner extension)**: trust level identical to the CLI — the endpoint sits behind the same `AdminUser` extractor (three-factor admin session). The QR is rendered server-side as SVG from the qrcode module matrix (dependency-free; the browser displays and rasterizes it); copy-image uses the clipboard PNG path with a copy-URL fallback. Account create/disable remain CLI-only, so the admin requirement's CLI-only sentence narrows to account management, not token issuance.
 
 ## Risks / Trade-offs
 

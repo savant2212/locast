@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Administrator manages user accounts and passkey enrollment
-The system SHALL allow an administrator (via server-local CLI) to create and disable user accounts and issue single-use, time-limited passkey enrollment tokens, and SHALL NOT allow unauthenticated self-registration. Account-management operations are intentionally CLI-only; the authenticated admin web view is limited to dedupe ambiguity review and catalog browse (design.md Decision 10). When the CLI issues an enrollment token it SHALL print the enrollment URL together with a terminal QR code encoding the same URL.
+The system SHALL allow an administrator (via server-local CLI) to create and disable user accounts and issue single-use, time-limited passkey enrollment tokens, and SHALL NOT allow unauthenticated self-registration. Account creation and disabling are intentionally CLI-only; enrollment-token issuance is additionally offered in the authenticated admin web view, presented there as a copyable QR image; the authenticated admin web view otherwise remains limited to dedupe ambiguity review and catalog browse (design.md Decision 10). When the CLI issues an enrollment token it SHALL print the enrollment URL together with a terminal QR code encoding the same URL.
 
 #### Scenario: Administrator creates an account and issues an enrollment token
 - **WHEN** an administrator creates a new user account and issues a passkey enrollment token
@@ -28,3 +28,7 @@ The system SHALL allow an administrator (via server-local CLI) to create and dis
 #### Scenario: Issued enrollment token is printed as a scannable QR code
 - **WHEN** the administrator CLI issues a passkey enrollment token
 - **THEN** it prints the enrollment URL as text together with a terminal QR code encoding the same URL
+
+#### Scenario: Admin web issues an enrollment token as a copyable QR image
+- **WHEN** an authenticated administrator issues an enrollment token from the admin web view
+- **THEN** the view shows the token's enrollment QR as an image that can be copied, alongside the enrollment URL

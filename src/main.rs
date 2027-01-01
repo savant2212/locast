@@ -215,6 +215,8 @@ fn router(state: AppState) -> Router {
         .route("/admin/catalog", get(admin::catalog_page))
         .route("/admin/catalog/{id}", get(admin::catalog_track_page))
         .route("/admin/metadata", get(admin::metadata_page))
+        .route("/admin/enrollment", get(admin::enrollment_page))
+        .route("/api/admin/enrollment/issue", post(admin::issue_enrollment_token))
         // Catalog read endpoints for authenticated users (Decision 14).
         .route("/api/catalog/tracks", get(catalog::list_handler))
         .route("/api/catalog/tracks/{track_id}", get(catalog::get_handler))
@@ -601,7 +603,7 @@ async fn cli_dispatch(cfg: &config::Config, args: &[String]) -> anyhow::Result<O
     Ok(handled.then_some(()))
 }
 
-fn enrollment_url(cfg: &config::Config, token: &str) -> String {
+pub(crate) fn enrollment_url(cfg: &config::Config, token: &str) -> String {
     let origin = cfg
         .webauthn
         .as_ref()

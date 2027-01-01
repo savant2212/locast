@@ -1117,6 +1117,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_web_issues_enrollment_token_with_qr_image() {
+        let c = ctx().await;
+        let (admin_id, cred_id, key) = enroll_passkey(&c, "admin").await;
+        let hash = crate::auth::hash_password("s3cret").unwrap();
+        sqlx::query(
+            "INSERT INTO user_passwords (user_id, password_hash, updated_at) VALUES (?, ?, 0)",
+        )
+        .bind(&admin_id)
+        .bind(&hash)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+        let secret = crate::auth::generate_totp_secret();
+        sqlx::query("INSERT INTO user_totp (user_id, secret, updated_at) VALUES (?, ?, 0)")
+            .bind(&admin_id)
+            .bind(&secret)
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        let (status, _, cookie) = admin_login(
+            &c,
+            "s3cret",
+            &crate::auth::totp_code(&secret, crate::auth::now_ms_public()).unwrap(),
+            &key,
+            &cred_id,
+            1,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let admin_cookie = session_id_from_cookie(cookie.as_ref().unwrap());
+
+        // Unauthenticated issuance is rejected.
+        let (status, _, _) = crate::testkit::post_json(
+            &c.app,
+            "/api/admin/enrollment/issue",
+            json!({ "login": "admin" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // An authenticated admin issues for a known login: url + SVG QR.
+        crate::auth::create_user(&c.pool, "lee", "user").await.unwrap();
+        let (status, value) = crate::testkit::post_json_cookie(
+            &c.app,
+            "/api/admin/enrollment/issue",
+            &admin_cookie,
+            json!({ "login": "lee" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "issue: {value}");
+        assert_eq!(value["login"], json!("lee"));
+        let url = value["url"].as_str().unwrap();
+        assert!(url.contains("/enroll?token="), "url: {url}");
+        let svg = value["svg"].as_str().unwrap();
+        assert!(svg.starts_with("<svg"), "svg: {svg}");
+
+        // Unknown login: 404.
+        let (status, _) = crate::testkit::post_json_cookie(
+            &c.app,
+            "/api/admin/enrollment/issue",
+            &admin_cookie,
+            json!({ "login": "nobody" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // The page renders for the admin session.
+        let (status, _, bytes) = crate::testkit::request(
+            &c.app,
+            "GET",
+            "/admin/enrollment",
+            Some(&admin_cookie),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&bytes).contains("Enrollment tokens"));
+    }
+
+    #[tokio::test]
     async fn admin_three_factor_login_single_step() {
         let c = ctx().await;
         let (admin_id, cred_id, key) = enroll_passkey(&c, "admin").await;

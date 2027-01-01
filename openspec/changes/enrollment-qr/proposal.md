@@ -7,6 +7,7 @@ Enrollment tokens reach users as URLs the admin pastes or types; the Android app
 ## What Changes
 
 - **Server CLI (print side)**: every enrollment-URL mint point (`locast user create`, `locast token issue`, bootstrap admin setup) prints the URL together with a terminal QR code encoding the same URL, reusing the existing `qrcode` rendering pattern.
+- **Admin web (mint side, owner-requested extension)**: the authenticated admin view gains enrollment-token issuance — a form page (`/admin/enrollment`) plus an `AdminUser`-guarded JSON endpoint — presenting the issued token's QR as a **copyable image** (server-rendered SVG from the qrcode module matrix, no new dependencies; copy-image rasterizes to PNG for the clipboard, with copy-URL as fallback). Account create/disable stay CLI-only.
 - **Android app (read side)**: new `enrollment-qr` requirement — the auth screen offers camera scan of the QR (`mobile_scanner` + runtime CAMERA permission), parses the enrollment URL, checks the URL host against the configured server endpoint, and fills the token field; the creation ceremony remains an explicit tap. Camera denied/absent → clear state, manual entry remains.
 - **No server contract change**: the QR transports the same enrollment URL the `/enroll` page and the native ceremony already consume. PWA unchanged (manual entry stays).
 
