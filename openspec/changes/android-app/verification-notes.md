@@ -45,7 +45,58 @@ Gate evidence:
   buffer shows no locast entries (one unrelated F-Droid crash).
   logcat: `WindowManager: Displayed so.savant.locast/.MainActivity`
   (first frame drawn) + FlutterJNI viewport metrics flowing.
-- Visual confirmation pending: the device has a secure PIN lock, so
-  screenshots show the keyguard rather than the Flutter UI. The
-  user should eyeball the app when convenient; every later drill
-  needs the unlocked device anyway.
+- Visual confirmation: obtained during the 1.2 drill (first-launch
+  screenshot, light Material 3 UI); later captures hit a black-frame
+  screencap artifact — see the 1.2 caveat.
+
+## 1.2 — Server endpoint configuration + API client (2027-01-01)
+
+Implementation:
+
+- `lib/src/config/endpoint.dart`: origin-only endpoint parse/normalize
+  (explicit scheme required — silent guessing would misconfigure
+  LAN-vs-TLS instances; default ports dropped; path/query/fragment
+  rejected) + persisted `EndpointStore`.
+- `lib/src/net/session_store.dart`: per-endpoint `locast_session`
+  cookie persistence behind a `KeyValueStore` abstraction; the
+  in-memory impl exists because TestWidgetsFlutterBinding overrides
+  HttpClient globally (every request would return 400), so client
+  tests run without the binding against a real loopback server.
+- `lib/src/net/locast_client.dart`: dart:io client — persisted session
+  cookie attach + Set-Cookie capture (value / Max-Age=0 clear), 8 s
+  connect + 12 s request timeouts, typed `LocastException`
+  (connection / server / auth; 401/403 → auth, never the offline
+  fallback), `probe()` (/healthz), `checkSession()` (/api/me).
+- `lib/main.dart`: first-launch endpoint prompt (spec scenario
+  "First-launch configuration") + home status stub (endpoint,
+  reachability, retry, change server); debugPrint telemetry for
+  drills.
+- Manifest: INTERNET permission + `usesCleartextTraffic` — self-hosted
+  endpoints are frequently plain http on a LAN and the user chooses
+  their own endpoint; https keeps full platform TLS validation
+  (recorded in design D7).
+- Flutter 3.50 deprecation: `package:flutter/material.dart` →
+  `package:material_ui/material_ui.dart` (the template's own dep).
+
+Static gates: `flutter analyze` No issues; `flutter test` **11/11**
+(endpoint parse/normalize, cookie parse, probe, timeout typing,
+checkSession, per-endpoint persistence).
+
+Device drill (moto g(9) plus, ZY227PH7N7):
+
+- First launch shows the endpoint prompt (screenshot). Typed
+  `https://locast.savant.so` + Save → persisted (run-as prefs:
+  `flutter.server_endpoint`).
+- Positive: logcat `locast probe https://locast.savant.so -> HTTP 200`
+  — TLS from the phone to the VPS instance.
+- Negative: seeded blackhole endpoint `https://10.255.255.1:8443`
+  via a run-as prefs write; relaunch → typed connection error within
+  the 8 s connect timeout (`cannot reach …: HTTP connection timed out
+  after 0:00:08`) — clear error, bounded wait, no hang. Good endpoint
+  restored afterwards (probe 200 again).
+- Fixed en route: error messages interpolated the Endpoint wrapper
+  ("Instance of 'Endpoint'") → `${endpoint.baseUrl}`.
+- Capture caveat: `screencap` intermittently returns black frames for
+  the Flutter surface after input interaction on this device (the same
+  build captured fine before interaction); drill state was verified
+  via prefs + logcat instead. Device quirk, not an app fault.

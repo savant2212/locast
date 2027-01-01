@@ -1,121 +1,237 @@
+// locast android client shell. Task 1.2 scope: server-endpoint
+// configuration + reachability (android-app spec "Client is configured
+// with a server endpoint"). Auth and playback UI land in later tasks.
+
 import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'src/config/endpoint.dart';
+import 'src/net/locast_client.dart';
+import 'src/net/session_store.dart';
 
 void main() {
-  runApp(const MyApp());
+  runApp(const LocastApp());
 }
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+class LocastApp extends StatelessWidget {
+  const LocastApp({super.key});
 
-  // This widget is the root of your application.
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Flutter Demo',
+      title: 'locast',
       theme: ThemeData(
-        // This is the theme of your application.
-        //
-        // TRY THIS: Try running your application with "flutter run". You'll see
-        // the application has a purple toolbar. Then, without quitting the app,
-        // try changing the seedColor in the colorScheme below to Colors.green
-        // and then invoke "hot reload" (save your changes or press the "hot
-        // reload" button in a Flutter-supported IDE, or press "r" if you used
-        // the command line to start the app).
-        //
-        // Notice that the counter didn't reset back to zero; the application
-        // state is not lost during the reload. To reset the state, use hot
-        // restart instead.
-        //
-        // This works for code too, not just values: Most code changes can be
-        // tested with just a hot reload.
-        colorScheme: .fromSeed(seedColor: Colors.deepPurple),
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal),
+        useMaterial3: true,
       ),
-      home: const MyHomePage(title: 'Flutter Demo Home Page'),
+      home: const AppRoot(),
     );
   }
 }
 
-class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key, required this.title});
-
-  // This widget is the home page of your application. It is stateful, meaning
-  // that it has a State object (defined below) that contains fields that affect
-  // how it looks.
-
-  // This class is the configuration for the state. It holds the values (in this
-  // case the title) provided by the parent (in this case the App widget) and
-  // used by the build method of the State. Fields in a Widget subclass are
-  // always marked "final".
-
-  final String title;
+class AppRoot extends StatefulWidget {
+  const AppRoot({super.key});
 
   @override
-  State<MyHomePage> createState() => _MyHomePageState();
+  State<AppRoot> createState() => _AppRootState();
 }
 
-class _MyHomePageState extends State<MyHomePage> {
-  int _counter = 0;
+class _AppRootState extends State<AppRoot> {
+  Endpoint? _endpoint;
+  bool _loaded = false;
 
-  void _incrementCounter() {
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final prefs = await SharedPreferences.getInstance();
+    final endpoint = EndpointStore(prefs).load();
+    if (!mounted) return;
     setState(() {
-      // This call to setState tells the Flutter framework that something has
-      // changed in this State, which causes it to rerun the build method below
-      // so that the display can reflect the updated values. If we changed
-      // _counter without calling setState(), then the build method would not be
-      // called again, and so nothing would appear to happen.
-      _counter++;
+      _endpoint = endpoint;
+      _loaded = true;
     });
   }
 
   @override
   Widget build(BuildContext context) {
-    // This method is rerun every time setState is called, for instance as done
-    // by the _incrementCounter method above.
-    //
-    // The Flutter framework has been optimized to make rerunning build methods
-    // fast, so that you can just rebuild anything that needs updating rather
-    // than having to individually change instances of widgets.
+    if (!_loaded) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    final endpoint = _endpoint;
+    if (endpoint == null) {
+      return EndpointSetupScreen(
+        onSaved: (saved) => setState(() => _endpoint = saved),
+      );
+    }
+    return HomeScreen(
+      endpoint: endpoint,
+      onChangeServer: () {
+        Navigator.of(context).push(MaterialPageRoute<void>(
+          builder: (_) => EndpointSetupScreen(
+            initial: endpoint.baseUrl,
+            onSaved: (saved) => setState(() => _endpoint = saved),
+          ),
+        ));
+      },
+    );
+  }
+}
+
+/// First-launch (or change-server) endpoint prompt: the spec requires a
+/// configured endpoint before authentication.
+class EndpointSetupScreen extends StatefulWidget {
+  final String? initial;
+  final ValueChanged<Endpoint>? onSaved;
+
+  const EndpointSetupScreen({super.key, this.initial, this.onSaved});
+
+  @override
+  State<EndpointSetupScreen> createState() => _EndpointSetupScreenState();
+}
+
+class _EndpointSetupScreenState extends State<EndpointSetupScreen> {
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.initial ?? '');
+  String? _error;
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    final endpoint = Endpoint.tryParse(_controller.text);
+    if (endpoint == null) {
+      debugPrint('endpoint setup: invalid input "${_controller.text}"');
+      setState(() => _error =
+          'Enter the full URL of your locast server, e.g. '
+          'https://locast.example.org');
+      return;
+    }
+    setState(() {
+      _error = null;
+      _busy = true;
+    });
+    final prefs = await SharedPreferences.getInstance();
+    await EndpointStore(prefs).save(endpoint);
+    debugPrint('endpoint setup: saved ${endpoint.baseUrl}');
+    if (!mounted) return;
+    widget.onSaved?.call(endpoint);
+    Navigator.of(context).pop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        // TRY THIS: Try changing the color here to a specific color (to
-        // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar
-        // change color while the other colors stay the same.
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-        // Here we take the value from the MyHomePage object that was created by
-        // the App.build method, and use it to set our appbar title.
-        title: Text(widget.title),
-      ),
-      body: Center(
-        // Center is a layout widget. It takes a single child and positions it
-        // in the middle of the parent.
+      appBar: AppBar(title: const Text('locast')),
+      body: Padding(
+        padding: const EdgeInsets.all(24),
         child: Column(
-          // Column is also a layout widget. It takes a list of children and
-          // arranges them vertically. By default, it sizes itself to fit its
-          // children horizontally, and tries to be as tall as its parent.
-          //
-          // Column has various properties to control how it sizes itself and
-          // how it positions its children. Here we use mainAxisAlignment to
-          // center the children vertically; the main axis here is the vertical
-          // axis because Columns are vertical (the cross axis would be
-          // horizontal).
-          //
-          // TRY THIS: Invoke "debug painting" (choose the "Toggle Debug Paint"
-          // action in the IDE, or press "p" in the console), to see the
-          // wireframe for each widget.
-          mainAxisAlignment: .center,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Text('You have pushed the button this many times:'),
+            const SizedBox(height: 24),
             Text(
-              '$_counter',
-              style: Theme.of(context).textTheme.headlineMedium,
+              'Connect to your locast server',
+              style: Theme.of(context).textTheme.headlineSmall,
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Self-hosted instances have their own address. '
+              'HTTPS keeps full certificate validation.',
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _controller,
+              keyboardType: TextInputType.url,
+              autofillHints: const [AutofillHints.url],
+              decoration: InputDecoration(
+                labelText: 'Server URL',
+                hintText: 'https://locast.example.org',
+                errorText: _error,
+              ),
+              onSubmitted: (_) => _save(),
+            ),
+            const SizedBox(height: 16),
+            FilledButton(
+              onPressed: _busy ? null : _save,
+              child: Text(_busy ? 'Saving…' : 'Save'),
             ),
           ],
         ),
       ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _incrementCounter,
-        tooltip: 'Increment',
-        child: const Icon(Icons.add),
+    );
+  }
+}
+
+/// Placeholder home until auth lands (task 2.x): shows the configured
+/// endpoint and its reachability, with retry and change-server.
+class HomeScreen extends StatefulWidget {
+  final Endpoint endpoint;
+  final VoidCallback onChangeServer;
+
+  const HomeScreen({super.key, required this.endpoint, required this.onChangeServer});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  String _status = 'probing…';
+
+  @override
+  void initState() {
+    super.initState();
+    _probe();
+  }
+
+  Future<void> _probe() async {
+    setState(() => _status = 'probing…');
+    final prefs = await SharedPreferences.getInstance();
+    final client =
+        LocastClient(widget.endpoint, SessionStore(SharedPreferencesStore(prefs)));
+    try {
+      final status = await client.probe();
+      debugPrint('locast probe ${widget.endpoint.baseUrl} -> HTTP $status');
+      if (!mounted) return;
+      setState(() => _status =
+          status == 200 ? 'reachable' : 'server returned HTTP $status');
+    } on LocastException catch (err) {
+      debugPrint('locast probe ${widget.endpoint.baseUrl} error: ${err.message}');
+      if (!mounted) return;
+      setState(() => _status = err.message);
+    } finally {
+      client.dispose();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('locast')),
+      body: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const SizedBox(height: 24),
+            Text(widget.endpoint.baseUrl,
+                style: Theme.of(context).textTheme.headlineSmall),
+            const SizedBox(height: 8),
+            Text(_status),
+            const SizedBox(height: 24),
+            OutlinedButton(onPressed: _probe, child: const Text('Retry')),
+            const SizedBox(height: 8),
+            TextButton(
+                onPressed: widget.onChangeServer,
+                child: const Text('Change server')),
+          ],
+        ),
       ),
     );
   }
