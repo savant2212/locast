@@ -17,7 +17,7 @@ See proposal.md — Why. State the design rests on (all verified against the rep
 **Goals**
 
 - Reproducible two-stage image: builder carries rust + node toolchains; runtime carries only the binary, the static tree, and ffmpeg-family tools.
-- Deployment contract that survives a library outage: healthcheck must not flap when a root degrades.
+- Deployment contract that survives a library outage: healthcheck must not flap when a root degrades, and the request path stays responsive when the library is slow — not merely unavailable (decision 11).
 - Volume layout that protects the two things the degraded-mode work exists for: SQLite (+WAL) and the warm cache stay on server-local disk.
 
 **Non-Goals**
@@ -25,7 +25,7 @@ See proposal.md — Why. State the design rests on (all verified against the rep
 - No registry/publishing pipeline (local build on the server); no multi-arch matrix (building on the target host is arch-neutral by definition).
 - No embedding of static assets into the binary (would change runtime code — out of scope).
 - No orchestration beyond a compose example (no k8s manifests, no systemd unit).
-- No spec changes (infra/tooling change; archive via `--skip-specs`).
+- No spec changes for the packaging/CI work itself (infra/tooling); the verification-driven library I/O isolation fix adds one requirement to `library-indexing` (decision 11) — the archive syncs specs rather than skipping them.
 
 ## Decisions
 
@@ -86,6 +86,26 @@ GitHub Actions builds and pushes `ghcr.io/savant2212/locast` on `master` pushes 
 
 - **aarch64**: trivial matrix addition — official `rust:alpine` has a linux/arm64 variant.
 - **riscv64** (user-flagged future): *not* a matrix addition — no official Rust image exists for riscv64; it needs custom builder provisioning (alpine riscv64 base + rustup tier-2 target) and QEMU emulation makes builds very slow. Deferred; revisit with a dedicated spike when a riscv64 host is real.
+
+### 11) Library I/O isolation (fix discovered during server verification)
+
+The first live scan on the VPS exposed a latent invariant violation: the indexer's synchronous library I/O ran directly on the tokio runtime — readdir walks, per-file `stat`, blocking ffprobe subprocesses, whole-file fingerprint reads, the 300 s poll snapshot, and the fill reachability stat. On a local disk this is invisible; on the home share's degraded path (200–460 ms RTT, 33% loss) both workers of the 2-CPU server parked in uninterruptible CIFS waits (`ps -L`: D state on `wait_for_response` / `folio_wait_bit_common`) and the HTTP server stopped accepting connections entirely — the opposite of the degraded-mode contract this project exists for.
+
+*Fix* (`f0b268c`): every blocking library-I/O call runs on tokio's blocking pool — a `run_blocking` (spawn_blocking) helper around the scan walk, per-file stat/probe/fingerprint, the poll `dir_snapshot` (both call sites), and the fill reachability stat (tokio::fs). Scans are SCAN_GUARD-serialized, so pool usage stays at one task at a time (pool default: 512 threads). Semantics preserved exactly (traversal order, error/walk handling, fingerprint values).
+
+*Invariant*: library access never blocks the request path. A slow or unavailable library degrades the library surface (root health, degraded mode, cache-served playback) — never request handling. Acceptance evidence: HTTP 200 during scans on the mounted share; workers idle (`do_epoll_wait`) while D-state CIFS waits live on blocking-pool threads. Specced as the `library-indexing` delta requirement.
+
+### 12) Library transport: WireGuard tunnel to the home share (A1)
+
+The share desktop sits behind home NAT; the direct IPv6 path rode the VPS's `ygg` overlay (TUN, yggdrasil-style — TCP-mesh routing, the worst carrier for SMB bulk) and degraded to 888–1921 ms RTT / 33% loss (~25–50 KB/s effective: a tree enumeration alone took 17 minutes). Settled on a WireGuard peer on the VPS's existing `wg0` (10.0.0.1/24, UDP 51820): the desktop (10.0.0.2/32) dials out behind NAT with `PersistentKeepalive = 25` — no router port-forwarding. Measurements after bring-up: 20 ms / 0% loss, 7.4 MB/s bulk (~75× the old path's scan rate).
+
+Deployment prerequisites recorded for reproducibility: the VPS firewall must accept udp/51820 (an iptables-nft catch-all reject otherwise eats initiations before WireGuard sees them — the bring-up's actual failure; the accept is persisted in the server config); the fstab server becomes `//10.0.0.2/music` (same mount options — `soft` keeps the degraded-mode contract on tunnel flaps). Full procedure: `/opt/locast/mount-smb.md`.
+
+### 13) Mount robustness across reboots
+
+Two gaps identified for the boot path: (1) the fstab mount is best-effort (`_netdev,nofail`, 30 s timeout) — if the desktop/tunnel isn't up yet, the attempt fails and nothing retries; (2) Docker binds are rprivate by default — a mount appearing on the host path later is invisible to the running container (the cutover hit this).
+
+*Fixes*: a retry timer (`locast-library-retry.service/.timer`, staged `/opt/locast/`) retries the generated `opt-locast-library.mount` every 60 s (no-op once mounted); the container was recreated with the library bind as `--mount type=bind,...,bind-propagation=rslave` (host `/` is `shared:1`, Docker 18.06) so late host mounts propagate live into the running container — the 300 s poll watcher picks up content, no container restart. Verified: container mountinfo shows `master:486` on `/library`. With the desktop off, locast degrades gracefully (warm cache serves) — the designed behavior.
 
 ## Risks / Trade-offs
 

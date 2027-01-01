@@ -224,6 +224,31 @@ Follow-on finding (not this change): the mount path itself is slow —
 Pending a bulk-read throughput measurement (`dd` over the mount) to decide
 path-fix vs sync-strategy before judging listen quality.
 
+## A1 — WireGuard tunnel to the home share (resolved 2027-01-01)
+
+The slow-path follow-up resolved via option A1: a WireGuard peer on the
+VPS's existing wg0 (10.0.0.1/24, UDP 51820), desktop dialing out behind
+NAT (10.0.0.2/32, PersistentKeepalive 25 — no router port-forwarding).
+The direct IPv6 path had degraded to 888-1921 ms RTT / 33% loss riding
+the VPS's ygg overlay (TUN, yggdrasil-style — TCP-mesh routing is the
+worst carrier for SMB bulk); the tunnel takes the direct internet path.
+
+Bring-up evidence chain: desktop initiations confirmed at the VPS NIC
+(tcpdump: 148-byte initiations from the home router WAN 95.55.102.45 at
+WireGuard retry cadence) but no handshake — root cause: VPS host firewall
+(iptables-nft) had a catch-all input reject and no accept for udp/51820
+(wg0 never had a peer; inbound was never opened). Fix: iptables INPUT
+accept for udp/51820 (persistence on the VPS side is the user's infra
+step). Post-fix: tunnel ping 20 ms / 0% loss; bulk read 7.4 MB/s (19 MB
+FLAC in 2.6 s vs a 17-minute tree enumeration on the old path).
+
+Cutover (container stopped -> lazy umount of the old mount, a stuck
+D-state find held it -> fstab //10.0.0.2/music -> mount -> start)
+verified: HTTP responsive during scan (healthz 200/7 ms — the starvation
+fix holding), scan resumed with catalog preserved, fill warmed 5
+artifacts / 9 pending — first-ever warm artifacts on the VPS. Tasks
+5.1/5.2 remain open pending playback verification on warmed tracks.
+
 Follow-up notes (deliberately not in this change): `sampled_fingerprint`
 reads the whole file but hashes only head + last 1 MiB — a seek-based read
 would cut scan bytes ~3.5x on slow mounts with byte-identical fingerprint
