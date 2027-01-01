@@ -163,11 +163,39 @@ impl WebauthnContext {
                 .map_err(|e| anyhow::anyhow!("webauthn native origin '{native}': {e}"))?;
             builder = builder.append_allowed_origin(&url);
         }
+        // Hash spelling of the same trust: colon-hex SHA-256 hashes
+        // expand to facet origins here, so operators paste keytool/
+        // assetlinks values directly (several keys = several hashes).
+        for hash in &wa.native_key_hashes {
+            builder = builder.append_allowed_origin(&facet_origin_for_key_hash(hash)?);
+        }
         Ok(WebauthnContext {
             webauthn: Arc::new(builder.build()?),
             ceremonies: Arc::new(CeremonyStore::new()),
         })
     }
+}
+
+/// Expands one APK signing certificate SHA-256 hash (colon-hex or bare
+/// hex, as keytool prints / assetlinks.json stores) into its
+/// `android:apk-key-hash:<base64url>` facet origin URL. Fail-fast on
+/// anything but a 32-byte SHA-256: a mistyped hash must not silently
+/// configure a trust entry that never matches.
+fn facet_origin_for_key_hash(hash: &str) -> anyhow::Result<Url> {
+    let raw = data_encoding::HEXUPPER
+        .decode(hash.replace(':', "").to_uppercase().as_bytes())
+        .map_err(|e| anyhow::anyhow!("webauthn native key hash '{hash}': {e}"))?;
+    if raw.len() != 32 {
+        anyhow::bail!(
+            "webauthn native key hash '{hash}': SHA-256 must be 32 bytes, got {}",
+            raw.len()
+        );
+    }
+    let facet = format!(
+        "android:apk-key-hash:{}",
+        data_encoding::BASE64URL_NOPAD.encode(&raw)
+    );
+    Url::parse(&facet).map_err(|e| anyhow::anyhow!("webauthn native origin '{facet}': {e}"))
 }
 
 // ------------------------------------------------------------- credential DB
@@ -916,6 +944,69 @@ mod tests {
         .await;
         let (status, value, cookie) = enroll_with_facet(&configured, "lee").await;
         assert_eq!(status, StatusCode::OK, "enroll with facet origin: {value}");
+        assert!(cookie.is_some(), "enrollment ends in a session");
+    }
+
+    #[test]
+    fn native_key_hash_expands_to_facet_origin() {
+        let hash = "C4:30:6D:82:46:D9:36:84:63:6B:A5:B4:1C:01:17:7D:9D:F1:E0:02:84:A3:E8:2C:B0:E5:D8:EF:36:AE:A5:BF";
+        let facet = "android:apk-key-hash:xDBtgkbZNoRja6W0HAEXfZ3x4AKEo-gssOXY7zaupb8";
+        assert_eq!(
+            super::facet_origin_for_key_hash(hash).unwrap(),
+            Url::parse(facet).unwrap()
+        );
+        // bare hex (no colons) is the same hash
+        assert_eq!(
+            super::facet_origin_for_key_hash(&hash.replace(':', "")).unwrap(),
+            Url::parse(facet).unwrap()
+        );
+        // fail-fast on malformed hashes: a mistyped entry must never
+        // silently configure a trust line that never matches
+        assert!(super::facet_origin_for_key_hash("C4:30").is_err());
+        assert!(super::facet_origin_for_key_hash("zz:zz").is_err());
+    }
+
+    #[tokio::test]
+    async fn native_key_hash_list_configures_facet_acceptance() {
+        // Hash spelling: paste keytool/assetlinks values, several keys
+        // as several hashes. The debug-key hash configures acceptance
+        // of the facet its builds stamp.
+        let c = crate::testkit::ctx_custom(|config| {
+            config.webauthn.as_mut().unwrap().native_key_hashes = vec![
+                "C4:30:6D:82:46:D9:36:84:63:6B:A5:B4:1C:01:17:7D:9D:F1:E0:02:84:A3:E8:2C:B0:E5:D8:EF:36:AE:A5:BF"
+                    .into(),
+            ];
+        })
+        .await;
+        let user_id = crate::auth::create_user(&c.pool, "lee", "user").await.unwrap();
+        let (token, _) =
+            crate::auth::issue_enrollment_token(&c.pool, &user_id).await.unwrap();
+        let (status, value, _) = post_json(
+            &c.app,
+            "/api/auth/webauthn/register/options",
+            json!({ "token": token }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "options: {value}");
+        let ceremony_id = value["ceremonyId"].as_str().unwrap().to_string();
+        let challenge = challenge_from_options(&value);
+        let key = test_signing_key();
+        let (_cred_id, credential) = crate::testkit::registration_fixture_with_origin(
+            &challenge,
+            &key,
+            "android:apk-key-hash:xDBtgkbZNoRja6W0HAEXfZ3x4AKEo-gssOXY7zaupb8",
+        );
+        let (status, value, cookie) = post_json(
+            &c.app,
+            "/api/auth/webauthn/register/verify",
+            json!({ "ceremonyId": ceremony_id, "credential": credential }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "enroll via hash-spelled config: {value}"
+        );
         assert!(cookie.is_some(), "enrollment ends in a session");
     }
 

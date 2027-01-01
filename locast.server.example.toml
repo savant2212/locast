@@ -30,6 +30,10 @@ origins = ["https://radio.example.com"]
 # own app's facet hash is the same trust statement as hosting its
 # Digital Asset Links file (W3C WebAuthn L3 §13.4.9; android-app D12).
 # native_origins = ["android:apk-key-hash:<hash-of-your-signing-cert>"]
+# Ergonomic alternative: paste signing-cert SHA-256 hashes (colon-hex, as
+# keytool prints them) and the server expands each to its facet origin;
+# several trusted keys = several hashes.
+# native_key_hashes = ["C4:30:6D:...:AE:A5:BF"]
 
 [session]
 cookie_secure = true

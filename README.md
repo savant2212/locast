@@ -226,7 +226,12 @@ signing key, in both representations:
 | Build-Mac debug keystore (`~/.android/debug.keystore`; signs debug *and* release-typed builds) | `android:apk-key-hash:xDBtgkbZNoRja6W0HAEXfZ3x4AKEo-gssOXY7zaupb8` | `C4:30:6D:82:46:D9:36:84:63:6B:A5:B4:1C:01:17:7D:9D:F1:E0:02:84:A3:E8:2C:B0:E5:D8:EF:36:AE:A5:BF` |
 
 Every additional trusted key (release key, alternate channel) adds one
-row here and one entry to each list; nothing else changes.
+row here and one entry to each list; nothing else changes. The
+`locast.toml` column can also be configured hash-first: `webauthn.
+native_key_hashes` accepts the colon-hex hashes directly (several keys =
+several hashes) and expands each to its facet origin server-side, so no
+manual base64url step is needed — the two spellings are interchangeable
+and may be mixed.
 
 ## Admin web view (dedupe review + catalog + bad metadata)
 

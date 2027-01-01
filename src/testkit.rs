@@ -208,6 +208,7 @@ async fn build(
         .unwrap();
     let mut config = crate::config::Config::default();
     config.webauthn = Some(crate::config::WebauthnConfig {
+        native_key_hashes: Vec::new(),
         native_origins: Vec::new(),
         rp_id: RP_ID.into(),
         origins: vec![ORIGIN.into()],
