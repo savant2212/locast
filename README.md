@@ -397,6 +397,50 @@ Verify Range passthrough through the proxy:
 `curl -H 'Range: bytes=0-1023' -D - https://radio.example.com/api/stream/<id>`
 expect `206` with an exact `Content-Range`.
 
+### Deploying with Docker
+
+The production target is a Linux server. CI builds and publishes a two-stage
+image to the GitHub Container Registry on every `master` push and `v*` tag
+(`ghcr.io/savant2212/locast` — public package: anonymous pull, no registry
+credentials on the server):
+
+| Tag | When |
+|---|---|
+| `edge` | every `master` push |
+| `latest` | `master` pushes and `v*` tags |
+| `1.2.3` / `1.2` | `v*` tags (semver) |
+| short sha | every build |
+
+```sh
+docker pull ghcr.io/savant2212/locast:latest
+```
+
+`compose.example.yml` wires the full deployment and `locast.server.example.toml`
+is the matching config sketch. Image shape:
+
+- **Builder** (`rust:alpine`): musl-native `cargo build --release` plus the
+  esbuild/vendor web-bundle step. **Runtime** (pinned `alpine`): the binary,
+  the `static/` tree, `ffmpeg`/`ffprobe` (bundled — no host prerequisites
+  beyond Docker itself), `ca-certificates`, `tzdata`; runs as a non-root
+  user; `WORKDIR /app` holds the binary and assets (served CWD-relative).
+- **Volumes** — server-local disk, never the network mount: `/app/data`
+  (SQLite +WAL; the imports spool rides inside it), `/app/cache` (warm set),
+  `/app/backups`. The music library bind-mounts **read-only** (`/library`);
+  the container user must be able to read it — check the host mount's
+  uid/gid options.
+- **Healthcheck** uses `/healthz` (liveness) and stays green during a
+  library outage on purpose — restarting on `/readyz` failures would amputate
+  the cache exactly when it must serve; see
+  [Health and status](#health-and-status) and
+  [Warm cache and degraded mode](#warm-cache-and-degraded-mode).
+- Config via `LOCAST_CONFIG`; `LOCAST_ADDR` / `LOCAST_DB` env overrides
+  apply as [under Run locally](#run-locally).
+
+Local-build fallback: `docker build -t locast .` (the same Dockerfile CI
+uses). Arch: amd64 today — aarch64 is a one-line matrix addition; riscv64
+would need custom builder provisioning (no official Rust image) and is
+deferred.
+
 ### Dependencies
 
 - `ffmpeg` / `ffprobe` must be on `PATH` for the account running the

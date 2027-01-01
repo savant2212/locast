@@ -1,0 +1,26 @@
+# Build-context diet (change: docker-deployment, task 1.1): everything the
+# builder regenerates or the image never needs.
+
+# Rust / build artifacts
+/target
+
+# Node dependencies and gitignored bundles — stage 1 regenerates them
+# (npm ci && npm run build; design decision 5).
+/node_modules
+/static/app.js
+/static/enroll.js
+/static/htmx.min.js
+
+# VCS and tooling
+.git
+
+# Local research data
+/.data
+
+# Runtime state from default-config runs at the repo root — never baked in.
+/locast.db
+/locast.db-shm
+/locast.db-wal
+/backups
+/imports-spool
+/cache

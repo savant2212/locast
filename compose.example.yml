@@ -1,0 +1,45 @@
+# Example compose for the Linux-server deployment (change: docker-deployment,
+# design decision 6). Copy to compose.yaml and adjust the host paths; the
+# README's "Deploying with Docker" section walks through it.
+#
+# The image is published by CI to ghcr.io (design decision 9): public
+# package, anonymous pull, no registry credentials on the server. The
+# local-build fallback is commented below (design decision 8).
+
+services:
+  locast:
+    image: ghcr.io/savant2212/locast:latest
+    # build: .            # local-build fallback — same Dockerfile CI uses
+    ports:
+      - "8080:8080"
+    environment:
+      LOCAST_CONFIG: /etc/locast/locast.toml
+      # LOCAST_ADDR / LOCAST_DB env overrides exist; the config file is
+      # authoritative (see locast.server.example.toml).
+    volumes:
+      - ./locast.toml:/etc/locast/locast.toml:ro
+      # State on server-local disk — never the network mount (design
+      # decision 6): SQLite (+WAL) and the warm cache both want local I/O.
+      # The imports spool rides inside the db dir (<db_dir>/imports-spool),
+      # so it needs no volume of its own.
+      - /var/lib/locast/data:/app/data
+      - /var/lib/locast/cache:/app/cache
+      - /var/lib/locast/backups:/app/backups
+      # Music library: host-native mount, read-only into the container.
+      # The container user must be able to read it — check the host mount's
+      # uid/gid options (README).
+      - /mnt/music:/library:ro
+    restart: unless-stopped
+
+# Plain docker run equivalent for engines without compose:
+#
+#   docker pull ghcr.io/savant2212/locast:latest
+#   docker run -d --name locast --restart unless-stopped \
+#     -p 8080:8080 \
+#     -e LOCAST_CONFIG=/etc/locast/locast.toml \
+#     -v ./locast.toml:/etc/locast/locast.toml:ro \
+#     -v /var/lib/locast/data:/app/data \
+#     -v /var/lib/locast/cache:/app/cache \
+#     -v /var/lib/locast/backups:/app/backups \
+#     -v /mnt/music:/library:ro \
+#     ghcr.io/savant2212/locast:latest

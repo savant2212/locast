@@ -1,0 +1,42 @@
+# Example server config for the Docker deployment (change: docker-deployment,
+# task 2.2). Mount it into the container (compose.example.yml) and point
+# LOCAST_CONFIG at it. Paths assume the container layout: WORKDIR /app,
+# volumes at /app/data, /app/cache, /app/backups, library bind at /library.
+
+listen_addr = "0.0.0.0:8080"
+db_path = "/app/data/locast.db"
+# WAL siblings live beside the db file; the imports spool too
+# (<db_dir>/imports-spool — src/imports.rs).
+
+[[library_roots]]
+path = "/library"
+# Read-only bind of the host music mount (compose.example.yml). kind = "nas"
+# reflects the host-side reality when it is a network mount; use "local" for
+# a server-local library. watcher = "poll" is the right choice through bind
+# mounts — inotify events do not propagate reliably from network mounts.
+kind = "nas"
+watcher = "poll"
+poll_interval_secs = 300
+
+[webauthn]
+# rp_id must equal the hostname users actually visit; origins must contain
+# the full https:// origins (config validation rejects mismatches — see the
+# README TLS section).
+rp_id = "radio.example.com"
+origins = ["https://radio.example.com"]
+
+[session]
+cookie_secure = true
+
+[transcode]
+# Default cache_dir is the relative "cache/transcode" — set it explicitly so
+# the warm set lands on the server-local-disk volume.
+cache_dir = "/app/cache"
+cache_max_mb = 20480
+
+[backup]
+dir = "/app/backups"
+
+# [cache] warm-set knobs (fill_concurrency, fill_rate_limit, watermark_pct,
+# grace_days, score weights) all take their design defaults — tuned for a
+# slow home uplink. Override here if the server's link is faster.
