@@ -504,3 +504,99 @@ Drill findings / device quirks (recorded, not blocking):
   feedback for the detour track (not in the server queue); the head
   then reloads on the next refresh. Out of 4.1 scope — the fallback
   task should decide the intended semantics.
+
+## 5.1 — Resilient offline fallback (2027-01-02)
+
+Implementation (mirrors ts/player.ts + the drilled resilient-offline-
+fallback change):
+
+- **Probe convergence over the four playback-path failures**: queue
+  fetch (network-level or 5xx → fallback; 401 → rethrow for the auth
+  flow — "session expiry is not offline"), stream/playback error
+  (offline → cached queue continues; healthy server → the server skip
+  primitive replaces the unplayable entry), skip-feedback failure and
+  advance failure (probe → offline → fallback with `advance` — the
+  failing track yields the floor even when cached; healthy → honest
+  status + one refresh). The probe is the queue endpoint itself:
+  healthy / offline (network error or 5xx) / unauthenticated (401).
+- **Offline entry**: idempotent; the cached queue is built with the
+  D5 selection order (pinned → prefetched-upcoming → liked/not-
+  recently-played, current excluded); a cached head continues
+  untouched, otherwise the offline head starts as a detour. A re-
+  failure voids any deferred re-sync.
+- **Deferred re-sync** (design decision 4): recovery sets
+  `resyncPending` — the detour track keeps playing to its natural
+  boundary (end or skip); at the boundary the server queue resumes
+  with no feedback posted for the detour track (it sits outside the
+  queue). The queue panel refreshes during the deferral window.
+- **Pending-feedback flush**: on exit, pending events flush in
+  clientTimestamp order; ack-clean on success, drop on 400
+  (permanently invalid), keep on 401/network (retry later). The
+  server dedupes by client UUID, so replays are idempotent. Skip and
+  like/dislike both mirror before sending (ts `sendFeedback` parity) —
+  a failed send never loses the event.
+- **Recovery probe**: bounded 30s poll while offline (server-side
+  outages never fire a connectivity event); a non-5xx answer —
+  including 401 — counts as recovered.
+- **Per-device toggle** (default on): gates every entry trigger; off
+  = classic halt with honest statuses, cache/prefetch/pin unaffected.
+  Persisted (`flutter.playback.offline-fallback.v1`), surfaced in the
+  cache sheet; an "Offline" indicator joins the status line.
+- **recordPlay alignment** (4.1 correction): the recent-play mirror
+  now stamps completions and skips (ts parity), not loads — offline
+  selection avoids tracks the user just heard/rejected, not tracks
+  that merely started. The 4.1 tests were updated accordingly.
+- The 4.1 observation (skip during a previoustrack detour) is
+  resolved by reference parity: during a deferred re-sync the skip
+  resumes the server queue without feedback; during an online detour
+  the feedback goes out exactly as ts sends it; offline detour skips
+  mirror as pending and continue the cached queue.
+
+Gates:
+
+- `flutter analyze`: no issues; `flutter test`: **108/108** (87 + 21
+  new fallback tests: probe mapping (connection/5xx/401/non-5xx),
+  fallback entry per failure path, toggle-off honesty on all paths,
+  floor-yielding on advance/skip/stream failure, cached-head
+  continuation, empty-queue halt, offline previous cached-only,
+  deferred re-sync (skip + end boundaries, re-entry voids), flush
+  order/400-drop/401-keep/network-keep, offline like "Queued for
+  sync" + flag write-through, recovery probe 5xx-stay/401-exit).
+- Device drill (A142 against the VPS, mirroring the
+  resilient-offline-fallback rounds):
+  - **Outage → cached playback without hang**: wifi+data off → skip
+    converged via the probe to the fallback; the finished head yielded
+    the floor and the offline head (Völuspá) played **from file**
+    ("load c12a0def from cache", position advancing) with the status
+    "Offline — playing from cache." + the Offline indicator.
+  - **Pending mirror**: the failed skip kept exactly one record; an
+    offline like showed "Liked. Queued for sync." and mirrored —
+    2 pending events verified in the prefs store.
+  - **Recovery → deferred re-sync**: network back on → the 30s
+    recovery probe exited offline ("Server recovered — resuming the
+    server queue after this track.") while the detour track kept
+    playing; the flush sent both events (server processed them: the
+    skip evicted the old head, the like applied — server head moved
+    to c12a0def).
+  - **Boundary**: skipping during the deferral posted no feedback for
+    the detour track (pending stayed empty) and refreshed the queue
+    panel. Edge recorded: the flushed skip had promoted the detour
+    track itself to server head (it was the first upcoming), so
+    "resuming the server queue" landed on the same track — ts-identical
+    semantics; the boundary mechanics (no detour feedback, flag
+    cleared, panel refresh) were still witnessed.
+  - **Toggle-off → honest halt**: fallback off + outage → "Queue
+    unavailable: cannot reach …" status, no offline mode, playback
+    continued on the same track, the skip stayed mirrored, and
+    prefetch kept scheduling (cache/prefetch/pin unaffected). Toggle
+    restored to on; clean relaunch played the cached server head.
+
+Drill findings (recorded, not blocking):
+
+- Prefetch downloads timed out once each during the network
+  re-establishment window (12s request timeout while the VPN
+  reconnected) — best-effort skip by design; the probe and ping were
+  clean (28ms) in the same window.
+- The recovery probe detected recovery within one 30s cycle after the
+  network returned; no connectivity-event hook is needed for the gate
+  (the bounded poll covers server-side and device-side recovery).

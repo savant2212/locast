@@ -23,7 +23,7 @@
 
 ## 5. Resilient fallback
 
-- [ ] 5.1 Mirror the drilled PWA flow (`ts/player.ts` reference): probe convergence over the four playback-path failures (stream, skip feedback, queue advance, queue fetch); offline entry with the selection order; deferred re-sync at the natural boundary; pending-feedback flush on recovery (UUID-dedupe idempotent); recovery probe while offline; per-device disable toggle (default on) halting honestly with cache/prefetch/pin still active. Gate: drill against the VPS mirroring the resilient-offline-fallback rounds — outage → cached playback without hang → recovery → deferred re-sync + queue refresh → pending-feedback flush; toggle-off → honest halt.
+- [x] 5.1 Mirror the drilled PWA flow (`ts/player.ts` reference): probe convergence over the four playback-path failures (stream, skip feedback, queue advance, queue fetch); offline entry with the selection order; deferred re-sync at the natural boundary; pending-feedback flush on recovery (UUID-dedupe idempotent); recovery probe while offline; per-device disable toggle (default on) halting honestly with cache/prefetch/pin still active. Gate: drill against the VPS mirroring the resilient-offline-fallback rounds — outage → cached playback without hang → recovery → deferred re-sync + queue refresh → pending-feedback flush; toggle-off → honest halt. *(Drill 2027-01-02 on A142 against the VPS: all legs witnessed; recordPlay alignment correction + the flushed-skip head edge recorded in verification notes.)*
 
 ## 6. Closeout
 

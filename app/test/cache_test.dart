@@ -435,7 +435,6 @@ void main() {
       await engine.loadTrack('t1', const []);
       expect(audio.played, hasLength(1));
       expect(audio.files, isEmpty);
-      await settle(() async => (await cache.getRecentPlays()).containsKey('t1'));
       engine.dispose();
     });
 
@@ -464,7 +463,6 @@ void main() {
       await engine.loadTrack('t1', const []);
       await engine.toggleLike();
       expect(await cache.getFlag('t1'), (liked: true, disliked: false));
-      await settle(() async => (await cache.getRecentPlays()).containsKey('t1'));
       engine.dispose();
       // A fresh engine over the same cache reads the stored flag.
       final audio2 = FakeAudio();
@@ -480,14 +478,24 @@ void main() {
       engine2.dispose();
     });
 
-    test('recordPlay stamps non-detour loads only', () async {
+    test('recordPlay stamps completions and skips, not loads (ts parity)', () async {
       final engine = buildEngine();
       await engine.loadTrack('t1', const []);
       await engine.loadTrack('t2', const [], detour: true);
-      await settle(() async => (await cache.getRecentPlays()).containsKey('t1'));
-      final plays = await cache.getRecentPlays();
-      expect(plays.containsKey('t1'), isTrue);
-      expect(plays.containsKey('t2'), isFalse);
+      // A load alone never stamps: ts records a play on natural
+      // completion or skip, so offline selection avoids tracks the
+      // user just heard/rejected — not tracks that merely started.
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect((await cache.getRecentPlays()).keys, isEmpty);
+      // Natural completion stamps the completed track (current = t2).
+      await engine.onEnded();
+      await settle(() async => (await cache.getRecentPlays()).containsKey('t2'));
+      expect((await cache.getRecentPlays()).containsKey('t2'), isTrue);
+      // A skip stamps the skipped track.
+      await engine.loadTrack('t3', const []);
+      await engine.onSkip();
+      await settle(() async => (await cache.getRecentPlays()).containsKey('t3'));
+      expect((await cache.getRecentPlays()).containsKey('t3'), isTrue);
       engine.dispose();
     });
 

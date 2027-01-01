@@ -23,6 +23,11 @@ import 'src/playback/live.dart';
 import 'src/playback/prefetch.dart';
 import 'src/ui/auth_screen.dart';
 
+/// Task 5.1: the per-device "offline fallback" setting key (default
+/// on; 'false' disables it — every fallback trigger then halts
+/// honestly with the cache/prefetch/pin paths still active).
+const String _fallbackKey = 'flutter.playback.offline-fallback.v1';
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final prefs = await SharedPreferences.getInstance();
@@ -332,6 +337,7 @@ class _HomeScreenState extends State<HomeScreen> {
   LocastClient? _client;
   AudioCache? _cache;
   PrefetchDriver? _prefetcher;
+  KeyValueStore? _kv;
 
   @override
   void initState() {
@@ -377,6 +383,9 @@ class _HomeScreenState extends State<HomeScreen> {
       cache: cache,
       prefetcher: prefetcher,
     );
+    // Task 5.1: the per-device offline-fallback toggle (default on).
+    engine.fallbackEnabled = kv.get(_fallbackKey) != 'false';
+    _kv = kv;
     widget.handler.attach(engine);
     setState(() {
       _engine = engine;
@@ -417,11 +426,21 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _showCachePanel() async {
     final cache = _cache;
-    if (cache == null) return;
+    final engine = _engine;
+    final kv = _kv;
+    if (cache == null || engine == null || kv == null) return;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      builder: (_) => _CacheSheet(cache: cache, quotaHit: _prefetcher?.quotaHit == true),
+      builder: (_) => _CacheSheet(
+        cache: cache,
+        quotaHit: _prefetcher?.quotaHit == true,
+        fallbackEnabled: engine.fallbackEnabled,
+        onFallbackChanged: (enabled) async {
+          engine.fallbackEnabled = enabled;
+          await kv.set(_fallbackKey, enabled.toString());
+        },
+      ),
     );
   }
 
@@ -530,6 +549,18 @@ class _HomeScreenState extends State<HomeScreen> {
                   ],
                 ),
                 const SizedBox(height: 8),
+                if (engine.offlineMode)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: const [
+                        Icon(Icons.cloud_off, size: 16),
+                        SizedBox(width: 4),
+                        Text('Offline'),
+                      ],
+                    ),
+                  ),
                 if (engine.status.isNotEmpty) Text(engine.status),
                 const SizedBox(height: 8),
                 Text('Queue depth: ${engine.queueDepth}'),
@@ -562,7 +593,16 @@ class _CacheSheet extends StatefulWidget {
   final AudioCache cache;
   final bool quotaHit;
 
-  const _CacheSheet({required this.cache, required this.quotaHit});
+  /// Task 5.1: the per-device offline-fallback toggle (default on).
+  final bool fallbackEnabled;
+  final void Function(bool enabled)? onFallbackChanged;
+
+  const _CacheSheet({
+    required this.cache,
+    required this.quotaHit,
+    required this.fallbackEnabled,
+    this.onFallbackChanged,
+  });
 
   @override
   State<_CacheSheet> createState() => _CacheSheetState();
@@ -572,6 +612,7 @@ class _CacheSheetState extends State<_CacheSheet> {
   late Future<_CacheSnapshot> _snapshot = _load();
   late final TextEditingController _capController =
       TextEditingController(text: '');
+  late bool _fallbackEnabled = widget.fallbackEnabled;
 
   Future<_CacheSnapshot> _load() async {
     final records = await widget.cache.listCached();
@@ -655,6 +696,20 @@ class _CacheSheetState extends State<_CacheSheet> {
                       child: const Text('Set'),
                     ),
                   ],
+                ),
+                const SizedBox(height: 12),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Offline fallback'),
+                  subtitle: const Text(
+                      'Resume playback from cache when the server is '
+                      'unreachable (default on; caching and pinning '
+                      'work either way)'),
+                  value: _fallbackEnabled,
+                  onChanged: (v) {
+                    setState(() => _fallbackEnabled = v);
+                    widget.onFallbackChanged?.call(v);
+                  },
                 ),
                 const SizedBox(height: 12),
                 if (data.records.isEmpty)
