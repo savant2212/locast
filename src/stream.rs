@@ -1349,7 +1349,10 @@ async fn serve(
     // Cache-first: a Ready artifact serves immediately — no source access,
     // Range semantics unchanged. During an outage this is the normal path
     // for the warmed default rung. Strict rung semantics (Decision 1): a
-    // cached artifact at a *different* rung never substitutes.
+    // cached artifact at a *different* rung never substitutes — the sole
+    // exception is the outage fallback below, which serves a LOWER rung
+    // when the requested one misses and the source is unreachable
+    // (change: degraded-rung-fallback).
     if let Some((ticket, path, size)) = state.stream_cache.try_claim_ready(&key) {
         state.stream_cache.note_served(&key).await;
         return serve_artifact(state, ticket, path, size, range_header).await;
@@ -1388,6 +1391,30 @@ async fn serve(
         }
     };
     if !reachable {
+        // Outage rung fallback (change: degraded-rung-fallback): the
+        // requested rung has no artifact and the source is unreachable —
+        // but a Ready artifact at a LOWER rung can still play. Scan the
+        // configured ladder below the requested rung, descending; the
+        // first Ready artifact wins (highest lower rung). Playability
+        // beats fidelity during an outage; upward substitution stays
+        // forbidden — a client that measured scarcity must never receive
+        // a stream that could stutter (audio-delivery spec).
+        for &rung in state.config.quality.levels.iter().rev() {
+            if rung >= quality {
+                continue;
+            }
+            let fb_key = StreamCache::key(track_id, rung, &source.source_version);
+            if let Some((ticket, path, size)) = state.stream_cache.try_claim_ready(&fb_key) {
+                tracing::info!(
+                    track_id,
+                    requested_rung = quality,
+                    served_rung = rung,
+                    "stream served lower rung during outage"
+                );
+                state.stream_cache.note_served(&fb_key).await;
+                return serve_artifact(state, ticket, path, size, range_header).await;
+            }
+        }
         return Err(StreamError::Unavailable(format!(
             "source unreachable for track {track_id}: {}",
             source.abs_path.display()
@@ -2563,6 +2590,80 @@ mod tests {
         let (status, _, _) = get_stream(&c, "/api/stream/t1?quality=64").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         std::fs::rename(c.dir.join("music-gone"), c.dir.join("music")).ok();
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    /// Outage rung fallback (change: degraded-rung-fallback): an adaptive
+    /// client requests 256 (the top rung on fast links) while the warm set
+    /// holds 192 — during an outage the cached 192 artifact plays instead
+    /// of a retryable 503. Playability beats fidelity; no source access,
+    /// no transcode job, Range semantics identical to a hit.
+    #[tokio::test]
+    async fn outage_fallback_serves_lower_cached_rung() {
+        let c = ctx(10_000, 3).await;
+        // Warm the default rung (192) with a real transcode …
+        let (status, _, body192) = get_stream(&c, "/api/stream/t1?quality=192").await;
+        assert_eq!(status, StatusCode::OK);
+        let jobs_after_warm = c.cache.jobs_started();
+        // … then cut the mount.
+        std::fs::rename(c.dir.join("music"), c.dir.join("music-gone")).unwrap();
+        // The 256 request misses its rung: the fallback serves the cached
+        // 192 artifact instead of the retryable 503 it would otherwise get.
+        let (status, _, body) = get_stream(&c, "/api/stream/t1?quality=256").await;
+        assert_eq!(status, StatusCode::OK, "lower-rung artifact serves during outage");
+        assert_eq!(body, body192, "the fallback served the 192 artifact");
+        assert_eq!(
+            c.cache.jobs_started(),
+            jobs_after_warm,
+            "fallback starts no transcode job (no source access)"
+        );
+        // Range/seek semantics are identical to a hit (shared serve path).
+        let (status, headers, body) =
+            get_stream_range(&c, "/api/stream/t1?quality=256", Some("bytes=0-99")).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body.len(), 100);
+        let cr = headers
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(cr.starts_with("bytes 0-99/"), "exact Content-Range: {cr}");
+        std::fs::rename(c.dir.join("music-gone"), c.dir.join("music")).ok();
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    /// The upward ban survives the fallback: a scarcity client (128) must
+    /// never receive the higher cached 192 — no rung below the request is
+    /// cached, so the retryable 503 stands.
+    #[tokio::test]
+    async fn outage_fallback_never_substitutes_upward() {
+        let c = ctx(10_000, 3).await;
+        // Warm the default rung (192) …
+        let (status, _, _) = get_stream(&c, "/api/stream/t1?quality=192").await;
+        assert_eq!(status, StatusCode::OK);
+        // … then cut the mount.
+        std::fs::rename(c.dir.join("music"), c.dir.join("music-gone")).unwrap();
+        let (status, _, _) = get_stream(&c, "/api/stream/t1?quality=128").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        std::fs::rename(c.dir.join("music-gone"), c.dir.join("music")).ok();
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    /// Normal operation is unchanged: with a reachable source, a rung miss
+    /// transcodes on demand at the requested rung — the fallback never
+    /// fires while the source is healthy, even though lower-rung artifacts
+    /// exist.
+    #[tokio::test]
+    async fn fallback_not_triggered_when_source_reachable() {
+        let c = ctx(10_000, 3).await;
+        // Warm the default rung (192): a lower-rung artifact exists.
+        let (status, _, body192) = get_stream(&c, "/api/stream/t1?quality=192").await;
+        assert_eq!(status, StatusCode::OK);
+        // Reachable source: the 256 miss transcodes on demand.
+        let (status, _, body256) = get_stream(&c, "/api/stream/t1?quality=256").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(body256, body192, "a real 256 transcode, not the 192 artifact");
+        assert_eq!(c.cache.jobs_started(), 2, "on-demand transcode ran");
         std::fs::remove_dir_all(&c.dir).ok();
     }
 }
