@@ -1574,11 +1574,11 @@ pub async fn load_catalog(pool: &sqlx::SqlitePool) -> anyhow::Result<Vec<Catalog
     let rows = sqlx::query(
         "SELECT t.id, t.artist, t.album, t.title, t.genre, t.year, \
          t.recording_mbid, t.artist_mbid, \
-         EXISTS(SELECT 1 FROM file_sources s WHERE s.track_id = t.id \
+         EXISTS(SELECT 1 FROM track_sources s WHERE s.track_id = t.id \
                 AND s.unavailable_at IS NULL) AS playable, \
-         COALESCE((SELECT MIN(s.added_at) FROM file_sources s WHERE s.track_id = t.id), 0) \
+         COALESCE((SELECT MIN(s.added_at) FROM track_sources s WHERE s.track_id = t.id), 0) \
            AS earliest_added_at, \
-         COALESCE((SELECT MAX(s.duration_ms) FROM file_sources s WHERE s.track_id = t.id), 0) \
+         COALESCE((SELECT MAX(s.duration_ms) FROM track_sources s WHERE s.track_id = t.id), 0) \
            AS duration_ms \
          FROM logical_tracks t WHERE t.merged_into_id IS NULL ORDER BY t.id",
     )

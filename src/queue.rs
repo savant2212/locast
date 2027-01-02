@@ -496,9 +496,10 @@ async fn advance(
     planning: &PlanningCtx<'_>,
 ) -> Result<Option<String>, AdvanceError> {
     // Canonical duration for the completed-play record (null when the
-    // track is unknown/unprobed).
+    // track is unknown/unprobed). Segment tracks resolve through the
+    // track_sources view to their own segment length.
     let duration: Option<(Option<i64>,)> = sqlx::query_as(
-        "SELECT (SELECT MAX(duration_ms) FROM file_sources WHERE track_id = ?)",
+        "SELECT (SELECT MAX(duration_ms) FROM track_sources WHERE track_id = ?)",
     )
     .bind(&body.track_id)
     .fetch_optional(pool)

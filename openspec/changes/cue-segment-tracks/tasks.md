@@ -12,7 +12,7 @@
 
 - [x] 3.1 Scan flow: locate sidecar cues beside audio files; non-split → derive segments (duration from the existing probe), tombstone any superseded whole-album track, insert segment tracks (cue TITLE/PERFORMER with album-level/pathmeta fallbacks, segment duration), null the file's `track_id`; per-track-FILE cues ignored; unparseable cue → single-track indexing + report line. Gate: unit tests over a fixture library (non-split dir, split dir, uncued long file, malformed cue).
 - [x] 3.2 Re-derivation on rescan: changed source re-derives its segments (old set tombstoned), removed source retires them, split-ified file re-derives the same way; dedupe grouping skips segment tracks. Gate: unit tests for each transition; tombstoned ids keep history FKs intact.
-- [ ] 3.3 Catalog/queue exposure: segment tracks surface with segment duration + cue-derived title/artist (no giant tracks in the catalog after a rescan of a cue album). Gate: catalog query tests; queue planning sees segments as ordinary tracks.
+- [x] 3.3 Catalog/queue exposure: segment tracks surface with segment duration + cue-derived title/artist (no giant tracks in the catalog after a rescan of a cue album). Gate: catalog query tests; queue planning sees segments as ordinary tracks.
 
 ## 4. Streaming
 

@@ -362,7 +362,7 @@ impl NormalizedIndex {
     async fn load(pool: &SqlitePool) -> anyhow::Result<Self> {
         let rows: Vec<(String, Option<String>, Option<String>, Option<i64>)> = sqlx::query_as(
             "SELECT t.id, t.artist, t.title, \
-              (SELECT MAX(s.duration_ms) FROM file_sources s WHERE s.track_id = t.id) \
+              (SELECT MAX(s.duration_ms) FROM track_sources s WHERE s.track_id = t.id) \
              FROM logical_tracks t WHERE t.merged_into_id IS NULL",
         )
         .fetch_all(pool)

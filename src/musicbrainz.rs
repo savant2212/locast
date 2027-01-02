@@ -222,7 +222,7 @@ pub async fn resolve_track<C: Ws2Client>(
     let track: Option<(Option<String>, Option<String>, Option<String>, Option<i64>)> =
         sqlx::query_as(
             "SELECT t.artist, t.title, t.recording_mbid, \
-              (SELECT MAX(s.duration_ms) FROM file_sources s WHERE s.track_id = t.id) \
+              (SELECT MAX(s.duration_ms) FROM track_sources s WHERE s.track_id = t.id) \
              FROM logical_tracks t WHERE t.id = ? AND t.merged_into_id IS NULL",
         )
         .bind(track_id)

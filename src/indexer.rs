@@ -2271,6 +2271,103 @@ FILE \"02. Song B.flac\" WAVE
         std::fs::remove_dir_all(&f.dir).ok();
     }
 
+    // ------------------------------------------------ catalog/queue exposure
+
+    #[tokio::test]
+    async fn cue_segments_surface_in_queue_planning() {
+        let f = non_split_fixture("cuequeue").await;
+        f.scan().await;
+
+        // The queue-planning loader sees each segment as an ordinary
+        // playable track with its OWN segment duration — not the album's.
+        let catalog = crate::sequencer::load_catalog(&f.pool).await.unwrap();
+        assert_eq!(catalog.len(), 3, "three segment tracks, no giant track");
+        let mut dur_of: HashMap<String, i64> = HashMap::new();
+        for t in &catalog {
+            assert!(t.playable, "{} is playable", t.title.as_deref().unwrap_or("?"));
+            assert_eq!(t.artist.as_deref(), Some("Test Artist"), "cue PERFORMER");
+            dur_of.insert(t.title.clone().unwrap_or_default(), t.duration_ms);
+        }
+        assert_eq!(dur_of.get("Song One"), Some(&3000), "segment duration, not the album");
+        assert_eq!(dur_of.get("Song Two"), Some(&3000));
+        assert!(dur_of.get("Song Three").copied().unwrap_or(0) > 0, "tail segment");
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cue_segments_surface_in_catalog() {
+        let f = non_split_fixture("cuecat").await;
+        f.scan().await;
+
+        let (tracks, total) = crate::catalog::list_tracks(&f.pool, 100, 0, None).await.unwrap();
+        assert_eq!(total, 3, "no giant track in the catalog");
+        assert_eq!(tracks.len(), 3);
+        for t in &tracks {
+            assert_eq!(t.source_count, 1, "each segment resolves a source");
+            assert_eq!(t.available_sources, 1);
+            assert_eq!(t.artist.as_deref(), Some("Test Artist"));
+        }
+        let mut titles: Vec<&str> = tracks.iter().filter_map(|t| t.title.as_deref()).collect();
+        titles.sort();
+        assert_eq!(titles, vec!["Song One", "Song Three", "Song Two"], "cue titles");
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cue_superseded_giant_track_is_not_playable() {
+        // Migration shape: a whole-album single track is superseded by its
+        // segments on rescan. The giant track's row survives (history) but
+        // is sourceless — not playable; only the segments are.
+        let f = CueFixture::new("cuegiant").await;
+        make_audio_full(&f.root.join("Album.flac"), "Album", "Test Artist", "Test Album", 10);
+        f.scan().await;
+        fs::write(f.root.join("Album.cue"), CUE_3TRACK).unwrap();
+        f.scan().await;
+
+        let catalog = crate::sequencer::load_catalog(&f.pool).await.unwrap();
+        let playable = catalog.iter().filter(|t| t.playable).count();
+        assert_eq!(playable, 3, "only the segments are playable");
+        assert!(
+            catalog.iter().any(|t| !t.playable && t.title.as_deref() == Some("Album")),
+            "the superseded giant track remains (unplayable) as history"
+        );
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cue_segments_score_in_retention() {
+        // The retention scan groups sources by track_id; a segmented
+        // album file carries NULL track_id, so the grouping must go
+        // through the track_sources view (a raw GROUP BY would fail to
+        // decode the NULL group, and segments would score signal-less).
+        let f = non_split_fixture("cueretention").await;
+        f.scan().await;
+
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT track_id FROM track_segments")
+                .fetch_all(&f.pool)
+                .await
+                .unwrap();
+        let ids: Vec<String> = rows.into_iter().map(|(id,)| id).collect();
+        assert_eq!(ids.len(), 3);
+
+        let p = crate::retention::ScoreParams::new(
+            &crate::config::Config::default().cache,
+            &crate::config::Config::default().sequencer,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64,
+        );
+        let scores = crate::retention::score_tracks(&f.pool, &ids, &p).await.unwrap();
+        assert_eq!(scores.len(), 3, "every segment scores");
+        for s in &scores {
+            // Freshly added (album file added_at) → nonzero newness.
+            assert!(s.score > 0.0, "{} scored > 0", s.track_id);
+        }
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
     /// Untagged 2s sine-wave flac (no metadata at all).
     fn write_untagged(path: &Path) {
         let status = Command::new("ffmpeg")

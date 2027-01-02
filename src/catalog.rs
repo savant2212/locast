@@ -103,8 +103,8 @@ pub async fn list_tracks(
     let base = "SELECT t.id AS track_id, t.artist, t.album, t.title, t.genre, t.year, \
          t.recording_mbid, t.artist_mbid, t.release_mbid, t.release_group_mbid, \
          t.dedupe_state, \
-         (SELECT COUNT(*) FROM file_sources s WHERE s.track_id = t.id) AS source_count, \
-         (SELECT COUNT(*) FROM file_sources s WHERE s.track_id = t.id \
+         (SELECT COUNT(*) FROM track_sources s WHERE s.track_id = t.id) AS source_count, \
+         (SELECT COUNT(*) FROM track_sources s WHERE s.track_id = t.id \
            AND s.unavailable_at IS NULL) AS available_sources \
          FROM logical_tracks t ";
     let order = "ORDER BY t.artist IS NULL, t.artist COLLATE NOCASE, \
@@ -178,10 +178,10 @@ pub async fn list_incomplete_metadata(
     .await?;
     let tracks: Vec<IncompleteTrack> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT t.id AS track_id, t.artist, t.album, t.title, t.genre, t.year, \
-         (SELECT s.root_path || '/' || s.rel_path FROM file_sources s \
+         (SELECT s.root_path || '/' || s.rel_path FROM track_sources s \
            WHERE s.track_id = t.id AND s.unavailable_at IS NULL \
            ORDER BY s.rel_path LIMIT 1) AS source_path, \
-         (SELECT MAX(s.duration_ms) FROM file_sources s WHERE s.track_id = t.id) AS duration_ms \
+         (SELECT MAX(s.duration_ms) FROM track_sources s WHERE s.track_id = t.id) AS duration_ms \
          FROM logical_tracks t {WHERE_INCOMPLETE} {ORDER_INCOMPLETE} \
          LIMIT ? OFFSET ?"
     )))
@@ -199,8 +199,8 @@ pub async fn get_track(pool: &SqlitePool, track_id: &str) -> anyhow::Result<Opti
         "SELECT t.id AS track_id, t.artist, t.album, t.title, t.genre, t.year, \
          t.recording_mbid, t.artist_mbid, t.release_mbid, t.release_group_mbid, \
          t.dedupe_state, \
-         (SELECT COUNT(*) FROM file_sources s WHERE s.track_id = t.id) AS source_count, \
-         (SELECT COUNT(*) FROM file_sources s WHERE s.track_id = t.id \
+         (SELECT COUNT(*) FROM track_sources s WHERE s.track_id = t.id) AS source_count, \
+         (SELECT COUNT(*) FROM track_sources s WHERE s.track_id = t.id \
            AND s.unavailable_at IS NULL) AS available_sources \
          FROM logical_tracks t WHERE t.id = ?",
     )
@@ -218,10 +218,10 @@ pub async fn get_track(pool: &SqlitePool, track_id: &str) -> anyhow::Result<Opti
     .await?;
     let merged_into = merged_row.and_then(|(m,)| m);
     let sources: Vec<SourceView> = sqlx::query_as::<_, SourceView>(
-        "SELECT s.id AS source_id, s.root_path, s.rel_path, s.format, s.encoding, s.bitrate, \
+        "SELECT s.source_id, s.root_path, s.rel_path, s.format, s.encoding, s.bitrate, \
          s.size_bytes, s.duration_ms, s.added_at, \
          (s.unavailable_at IS NOT NULL) AS unavailable \
-         FROM file_sources s WHERE s.track_id = ? ORDER BY s.rel_path",
+         FROM track_sources s WHERE s.track_id = ? ORDER BY s.rel_path",
     )
     .bind(track_id)
     .fetch_all(pool)

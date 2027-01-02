@@ -828,7 +828,7 @@ async fn warm_set_status_lines(
     let total: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM logical_tracks t \
          WHERE t.merged_into_id IS NULL \
-           AND EXISTS (SELECT 1 FROM file_sources s \
+           AND EXISTS (SELECT 1 FROM track_sources s \
                        WHERE s.track_id = t.id AND s.unavailable_at IS NULL)",
     )
     .fetch_one(pool)

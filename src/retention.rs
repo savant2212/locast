@@ -171,10 +171,12 @@ pub async fn score_tracks(
         .saturating_mul(DAY_MS);
     let cutoff = p.now_ms.saturating_sub(horizon_ms);
 
-    // Most recent library addition per track.
+    // Most recent library addition per track. Through the track_sources
+    // view so segmented album files (NULL track_id) do not produce a NULL
+    // group, and segment tracks score on their album file's added_at.
     let added: HashMap<String, i64> =
         sqlx::query_as::<_, (String, i64)>(
-            "SELECT track_id, MAX(added_at) FROM file_sources GROUP BY track_id",
+            "SELECT track_id, MAX(added_at) FROM track_sources GROUP BY track_id",
         )
         .fetch_all(pool)
         .await?
