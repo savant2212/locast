@@ -7,6 +7,7 @@ mod auth;
 mod backup;
 mod catalog;
 mod config;
+mod cuesheet;
 mod db;
 mod dedupe;
 mod enrich;
