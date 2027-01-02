@@ -217,39 +217,10 @@ pub fn parse_cue(text: &str) -> CueParse {
     }
 }
 
-/// [`parse_cue`] plus boundary derivation against the probed file
-/// duration: segment ends are the next segment's starts (inter-track
-/// gaps belong to the preceding segment's tail); the final segment ends
-/// at `file_duration_ms`. Offsets the file cannot supply (duration at or
-/// before the last start) are [`CueParse::Malformed`].
-pub fn parse_cue_for_file(text: &str, file_duration_ms: u64) -> CueParse {
-    match parse_cue(text) {
-        CueParse::Segment {
-            file_name,
-            album_title,
-            album_performer,
-            segments,
-        } => {
-            if file_duration_ms <= segments.last().unwrap().start_ms {
-                return CueParse::Malformed(format!(
-                    "file duration {file_duration_ms}ms does not cover the last track start {}ms",
-                    segments.last().unwrap().start_ms
-                ));
-            }
-            CueParse::Segment {
-                file_name,
-                album_title,
-                album_performer,
-                segments,
-            }
-        }
-        other => other,
-    }
-}
-
 /// Segment end offsets (ms): each segment ends at the next segment's
-/// start; the final segment ends at the probed file duration. Callers
-/// validate via [`parse_cue_for_file`] before using this.
+/// start (inter-track gaps belong to the preceding segment's tail); the
+/// final segment ends at the probed file duration. The caller validates
+/// that the duration covers the last track start before using this.
 pub fn segment_ends(segments: &[CueSegment], file_duration_ms: u64) -> Vec<u64> {
     segments
         .iter()
@@ -433,10 +404,11 @@ FILE \"x.flac\" WAVE
     }
 
     #[test]
-    fn parse_for_file_derives_ends_and_rejects_short_files() {
-        // 3 tracks; file 10:00:00 → ends at next starts; last = duration.
+    fn segment_ends_derive_boundaries_from_starts_and_duration() {
+        // 3 tracks; a 10:00:00 file → each segment ends at the next
+        // start, the final one at the duration.
         let long_enough = 10 * 60 * 1000;
-        match parse_cue_for_file(SINGLE_FILE_CUE, long_enough) {
+        match parse_cue(SINGLE_FILE_CUE) {
             CueParse::Segment { segments, .. } => {
                 let ends = segment_ends(&segments, long_enough);
                 assert_eq!(ends[0], 252493, "gap belongs to the preceding tail");
@@ -445,9 +417,6 @@ FILE \"x.flac\" WAVE
             }
             other => panic!("expected Segment, got {other:?}"),
         }
-        // Duration at/before the last start: offsets the file cannot supply.
-        let short = parse_cue_for_file(SINGLE_FILE_CUE, 480160);
-        assert!(matches!(short, CueParse::Malformed(_)));
     }
 
     #[test]

@@ -116,11 +116,16 @@ async fn load_tracks(pool: &SqlitePool) -> Vec<TrackRow> {
     .unwrap_or_default()
 }
 
-/// All file sources as `SourceInfo` (local/NAS marked).
+/// All file sources as `SourceInfo` (local/NAS marked). Segmented album
+/// files carry a NULL `track_id` (change: cue-segment-tracks): they are
+/// not single-track sources, so they are excluded here — their segment
+/// tracks resolve sources through `track_segments` (streaming task 4.1),
+/// and dedupe grouping never sees them (design Decision 4).
 async fn load_sources(pool: &SqlitePool, local_roots: &[String]) -> Vec<SourceInfo> {
     sqlx::query_as::<_, SourceInfoRow>(
         "SELECT s.id AS source_id, s.track_id, s.rel_path, s.root_path, s.format, s.bitrate, \
-         s.size_bytes, s.mtime, s.duration_ms, s.added_at, s.unavailable_at FROM file_sources s",
+         s.size_bytes, s.mtime, s.duration_ms, s.added_at, s.unavailable_at \
+         FROM file_sources s WHERE s.track_id IS NOT NULL",
     )
     .fetch_all(pool)
     .await

@@ -3,8 +3,9 @@
 //! (startup background task, scheduled rescan, manual trigger).
 
 use std::{
+    collections::HashMap,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -255,6 +256,16 @@ fn is_audio(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Cue-sheet sidecar (change: cue-segment-tracks): a `.cue` file beside
+/// an audio file. Collected during the walk so a non-split album file can
+/// be segmented; parsed once per directory in [`scan_root`].
+fn is_cue(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("cue"))
+        .unwrap_or(false)
+}
+
 /// Walk one root and upsert file sources. Files that cannot be probed are
 /// logged and skipped; (size, mtime) unchanged rows are left untouched;
 /// files no longer present on disk are marked unavailable (the logical track
@@ -463,6 +474,10 @@ pub async fn scan_root(pool: &SqlitePool, root: &RootConfig) -> ScanReport {
         let listing = run_blocking(move || {
             let mut dirs = Vec::new();
             let mut files = Vec::new();
+            // Cue sidecars ride the same listing (change:
+            // cue-segment-tracks): their bytes are read here on the
+            // blocking pool and parsed once per directory below.
+            let mut cues: Vec<(PathBuf, Vec<u8>)> = Vec::new();
             let entries = fs::read_dir(&dir).map_err(|e| format!("read_dir {dir_label}: {e}"))?;
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -472,14 +487,29 @@ pub async fn scan_root(pool: &SqlitePool, root: &RootConfig) -> ScanReport {
                 };
                 if file_type.is_dir() {
                     dirs.push(path);
-                } else if file_type.is_file() && is_audio(&path) {
-                    files.push(path);
+                } else if file_type.is_file() {
+                    if is_audio(&path) {
+                        files.push(path);
+                    } else if is_cue(&path) {
+                        match fs::read(&path) {
+                            Ok(bytes) => cues.push((path, bytes)),
+                            Err(err) => {
+                                // An unreadable cue never blocks the scan:
+                                // the directory's files index as before.
+                                tracing::warn!(
+                                    cue = %path.display(),
+                                    error = %err,
+                                    "cue sidecar unreadable; indexing directory files normally"
+                                );
+                            }
+                        }
+                    }
                 }
             }
-            Ok((dirs, files))
+            Ok((dirs, files, cues))
         })
         .await;
-        let (subdirs, audio_files) = match listing {
+        let (subdirs, audio_files, dir_cues) = match listing {
             Ok(pair) => pair,
             // Temporarily unavailable mount / permission issue: log and
             // leave catalog entries alone (design.md Decision 3;
@@ -499,6 +529,36 @@ pub async fn scan_root(pool: &SqlitePool, root: &RootConfig) -> ScanReport {
             }
         };
         stack.extend(subdirs);
+        // Parse this directory's cue sidecars once (change:
+        // cue-segment-tracks): a non-split cue maps its referenced
+        // audio basename to the segment plan; per-track-FILE (already
+        // split) and single-track cues map to nothing; a malformed cue
+        // is reported and the directory's files index as before.
+        let mut cue_by_basename: HashMap<String, crate::cuesheet::CueParse> = HashMap::new();
+        for (cue_path, cue_bytes) in &dir_cues {
+            let text = crate::cuesheet::decode(cue_bytes);
+            let parsed = crate::cuesheet::parse_cue(&text);
+            // A non-split cue maps its referenced audio basename to the
+            // segment plan; clone the name so `parsed` can move into the
+            // map below.
+            let seg_ref = match &parsed {
+                crate::cuesheet::CueParse::Segment { file_name, .. } => Some(file_name.clone()),
+                _ => None,
+            };
+            if let Some(file_name) = seg_ref {
+                let ref_base = Path::new(&file_name)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| file_name.clone());
+                cue_by_basename.insert(ref_base, parsed);
+            } else if let crate::cuesheet::CueParse::Malformed(reason) = &parsed {
+                tracing::warn!(
+                    cue = %cue_path.display(),
+                    reason = %reason,
+                    "malformed cue sidecar; indexing directory files as single tracks"
+                );
+            }
+        }
         for path in audio_files {
             let rel = path
                 .strip_prefix(base)
@@ -506,7 +566,12 @@ pub async fn scan_root(pool: &SqlitePool, root: &RootConfig) -> ScanReport {
                 .to_string_lossy()
                 .replace('\\', "/");
             seen.insert(rel.clone());
-            match scan_file(pool, root, &rel, &path).await {
+            let basename = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let cue = cue_by_basename.get(&basename);
+            match scan_file(pool, root, &rel, &path, cue).await {
                 Ok(Outcome::Added(track_id)) => {
                     report.added += 1;
                     report.discovered.push(track_id);
@@ -514,6 +579,14 @@ pub async fn scan_root(pool: &SqlitePool, root: &RootConfig) -> ScanReport {
                 Ok(Outcome::Updated(track_id)) => {
                     report.updated += 1;
                     report.discovered.push(track_id);
+                }
+                Ok(Outcome::Segmented(track_ids, was_new)) => {
+                    if was_new {
+                        report.added += 1;
+                    } else {
+                        report.updated += 1;
+                    }
+                    report.discovered.extend(track_ids);
                 }
                 Ok(Outcome::Unchanged) => report.unchanged += 1,
                 Err(err) => {
@@ -580,6 +653,10 @@ enum Outcome {
     /// Source changed (size/mtime/metadata); payload = track id.
     Updated(String),
     Unchanged,
+    /// Source indexed as per-track segments of one non-split cue file
+    /// (change: cue-segment-tracks). Payload = (segment track ids for the
+    /// fill hook, whether the file source was newly inserted).
+    Segmented(Vec<String>, bool),
 }
 
 /// True when a catalog field carries real content (non-NULL, non-blank).
@@ -612,11 +689,297 @@ fn fill_derived(probed: &mut ProbedAudio, rel: &str, path: &Path) {
     }
 }
 
+/// One existing `file_sources` row as the scan sees it, joined with its
+/// (possibly absent — segmented files carry NULL) logical track's display
+/// fields. `duration_ms` rides along so an unchanged segmented file can be
+/// re-derived probe-free (change: cue-segment-tracks).
+type ExistingRow = (
+    String,
+    Option<String>,
+    i64,
+    i64,
+    Option<String>,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
+
+/// Insert a provisional logical track from probed metadata and return its
+/// id. Shared by the new-file path and the segmented→single re-derivation
+/// in the changed path (change: cue-segment-tracks).
+async fn insert_provisional_track(
+    pool: &SqlitePool,
+    probed: &ProbedAudio,
+    rel: &str,
+) -> Result<String, String> {
+    let track_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO logical_tracks (id, artist, album, title, genre, year, \
+         recording_mbid, artist_mbid, release_mbid, release_group_mbid, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&track_id)
+    .bind(probed.artist.as_deref())
+    .bind(probed.album.as_deref())
+    .bind(probed.title.as_deref())
+    .bind(probed.genre.as_deref())
+    .bind(probed.year)
+    .bind(probed.recording_mbid.as_deref())
+    .bind(probed.artist_mbid.as_deref())
+    .bind(probed.release_mbid.as_deref())
+    .bind(probed.release_group_mbid.as_deref())
+    .bind(now_ms())
+    .bind(now_ms())
+    .execute(pool)
+    .await
+    .map_err(|e| format!("db track insert {rel}: {e}"))?;
+    Ok(track_id)
+}
+
+/// Whether `source_id` already has segment rows (change:
+/// cue-segment-tracks idempotency: an unchanged segmented file is a
+/// no-op on rescan, not re-derived).
+async fn segments_exist(pool: &SqlitePool, source_id: &str) -> Result<bool, String> {
+    let row: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM track_segments WHERE file_source_id = ? LIMIT 1")
+        .bind(source_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("db segments check: {e}"))?;
+    Ok(row.is_some())
+}
+
+/// Create one logical track per cue segment plus its `track_segments`
+/// row (offsets into `source_id`; the final segment ends at
+/// `duration_ms`). Identity: cue TITLE/PERFORMER win, album-level cue
+/// headers and path/file derivation fill the gaps (design Decision 2).
+/// Segment tracks carry no group key — dedupe iterates sources, and a
+/// segment track has none pointing at it, so it never auto-groups
+/// (Decision 4). MBIDs stay NULL: cues carry none (design Non-Goals).
+#[allow(clippy::too_many_arguments)]
+async fn insert_segment_tracks(
+    pool: &SqlitePool,
+    source_id: &str,
+    rel: &str,
+    path: &Path,
+    probed: &ProbedAudio,
+    segments: &[crate::cuesheet::CueSegment],
+    duration_ms: i64,
+    album_title: Option<&str>,
+    album_performer: Option<&str>,
+) -> Result<Vec<String>, String> {
+    // Path/filename fallbacks — the same derivation fill_derived uses.
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().trim().to_string())
+        .unwrap_or_default();
+    let parts: Vec<&str> = rel.split('/').collect();
+    let dir_segs: Vec<String> = parts[..parts.len() - 1]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let (dir_artist, dir_album) = crate::pathmeta::derive_from_dirs(&dir_segs, &stem);
+    let names = crate::pathmeta::parse_filename(&stem, dir_artist.as_deref());
+
+    let ends = crate::cuesheet::segment_ends(segments, duration_ms.max(0) as u64);
+    let mut ids = Vec::with_capacity(segments.len());
+    for (seg, end_ms) in segments.iter().zip(ends.iter()) {
+        let title: Option<&str> = seg
+            .title
+            .as_deref()
+            .or(album_title)
+            .or(names.title.as_deref())
+            .or(probed.title.as_deref());
+        let artist: Option<&str> = seg
+            .performer
+            .as_deref()
+            .or(album_performer)
+            .or(dir_artist.as_deref())
+            .or(names.artist.as_deref())
+            .or(probed.artist.as_deref());
+        let album: Option<&str> = album_title
+            .or(probed.album.as_deref())
+            .or(dir_album.as_deref());
+        let track_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO logical_tracks (id, group_key, artist, album, title, genre, year, \
+             created_at, updated_at) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&track_id)
+        .bind(artist)
+        .bind(album)
+        .bind(title)
+        .bind(probed.genre.as_deref())
+        .bind(probed.year)
+        .bind(now_ms())
+        .bind(now_ms())
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db segment track insert {rel}: {e}"))?;
+        sqlx::query(
+            "INSERT INTO track_segments (track_id, file_source_id, start_ms, end_ms) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&track_id)
+        .bind(source_id)
+        .bind(seg.start_ms as i64)
+        .bind(*end_ms as i64)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db segment row insert {rel}: {e}"))?;
+        ids.push(track_id);
+    }
+    Ok(ids)
+}
+
+/// Index a non-split cue album file as per-track segments (change:
+/// cue-segment-tracks, design Decisions 1–3). One logical track per cue
+/// track + a `track_segments` row each; the file source's `track_id` goes
+/// NULL (the file is not a single track). A previously indexed whole-album
+/// track is superseded: its source association goes away and it retires
+/// sourceless — the existing "no playable source" 404 semantics — with
+/// history rows untouched.
+///
+/// Idempotent: an unchanged, already-segmented source is a no-op. A
+/// changed source re-probes and re-derives (stale segments retire — they
+/// lose their `track_segments` row and go sourceless). An unchanged source
+/// that was a single track before cue support (the migration case) derives
+/// from a fresh probe. `Ok(None)` = the cue's offsets the file cannot
+/// supply: index it as a single track instead.
+#[allow(clippy::too_many_arguments)]
+async fn segment_cue_file(
+    pool: &SqlitePool,
+    root: &RootConfig,
+    rel: &str,
+    path: &Path,
+    size: i64,
+    mtime: i64,
+    existing: Option<&ExistingRow>,
+    segments: &[crate::cuesheet::CueSegment],
+    album_title: Option<&str>,
+    album_performer: Option<&str>,
+) -> Result<Option<Outcome>, String> {
+    // Existing-row facts (indices per ExistingRow; title/artist/album at
+    // 6..8 are not needed — the cue carries segment identity).
+    let (old_source_id, old_track_id, old_size, old_mtime, old_unavailable) = match existing {
+        Some(r) => (Some(r.0.clone()), r.1.clone(), r.2, r.3, r.9),
+        None => (None, None, 0, 0, None),
+    };
+    let unchanged = old_source_id.is_some() && old_size == size && old_mtime == mtime;
+
+    // Idempotent no-op: unchanged and already segmented (steady-state
+    // rescan stays probe-free).
+    if unchanged
+        && old_track_id.is_none()
+        && segments_exist(pool, old_source_id.as_deref().unwrap()).await?
+    {
+        return Ok(Some(Outcome::Unchanged));
+    }
+
+    // Probe for segment metadata (genre/year/album fallbacks) + duration.
+    let probe_path = path.to_path_buf();
+    let mut probed = run_blocking(move || probe(&probe_path)).await?;
+    fill_derived(&mut probed, rel, path);
+
+    // Offsets the file cannot supply (duration at/before the last track
+    // start): fall back to single-track indexing.
+    let last_start = segments.last().map(|s| s.start_ms as i64).unwrap_or(0);
+    if probed.duration_ms <= last_start {
+        tracing::warn!(
+            rel = %rel,
+            duration_ms = probed.duration_ms,
+            last_start,
+            "cue offsets exceed the file duration; indexing as a single track"
+        );
+        return Ok(None);
+    }
+
+    let was_new = old_source_id.is_none();
+    let source_id = old_source_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    if was_new {
+        let fp_path = path.to_path_buf();
+        let fingerprint = run_blocking(move || sampled_fingerprint(&fp_path)).await?;
+        sqlx::query(
+            "INSERT INTO file_sources (id, track_id, root_path, rel_path, format, encoding, \
+             bitrate, size_bytes, mtime, fingerprint, duration_ms, added_at) \
+             VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&source_id)
+        .bind(root.path.to_string_lossy().as_ref())
+        .bind(rel)
+        .bind(probed.format.as_deref())
+        .bind(probed.encoding.as_deref())
+        .bind(probed.bitrate)
+        .bind(size)
+        .bind(mtime)
+        .bind(fingerprint)
+        .bind(probed.duration_ms)
+        .bind(now_ms())
+        .execute(pool)
+        .await
+        .map_err(|e| format!("db segmented source insert {rel}: {e}"))?;
+    } else {
+        // Retire any stale segments (re-derivation) and detach the single
+        // track association; refresh the row when the file changed.
+        sqlx::query("DELETE FROM track_segments WHERE file_source_id = ?")
+            .bind(&source_id)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("db retire segments {rel}: {e}"))?;
+        if unchanged {
+            sqlx::query(
+                "UPDATE file_sources SET track_id = NULL, unavailable_at = NULL WHERE id = ?",
+            )
+            .bind(&source_id)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("db detach source {rel}: {e}"))?;
+        } else {
+            let fp_path = path.to_path_buf();
+            let fingerprint = run_blocking(move || sampled_fingerprint(&fp_path)).await?;
+            sqlx::query(
+                "UPDATE file_sources SET track_id = NULL, size_bytes = ?, mtime = ?, \
+                 fingerprint = ?, duration_ms = ?, format = ?, encoding = ?, bitrate = ?, \
+                 unavailable_at = NULL WHERE id = ?",
+            )
+            .bind(size)
+            .bind(mtime)
+            .bind(fingerprint)
+            .bind(probed.duration_ms)
+            .bind(probed.format.as_deref())
+            .bind(probed.encoding.as_deref())
+            .bind(probed.bitrate)
+            .bind(&source_id)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("db segmented source update {rel}: {e}"))?;
+        }
+    }
+    let _ = old_unavailable;
+
+    let ids = insert_segment_tracks(
+        pool,
+        &source_id,
+        rel,
+        path,
+        &probed,
+        segments,
+        probed.duration_ms,
+        album_title,
+        album_performer,
+    )
+    .await?;
+    Ok(Some(Outcome::Segmented(ids, was_new)))
+}
+
 async fn scan_file(
     pool: &SqlitePool,
     root: &RootConfig,
     rel: &str,
     path: &Path,
+    cue: Option<&crate::cuesheet::CueParse>,
 ) -> Result<Outcome, String> {
     let stat_path = path.to_path_buf();
     let meta = run_blocking(move || {
@@ -631,19 +994,9 @@ async fn scan_file(
         .map(|d| d.as_millis() as i64)
         .unwrap_or_default();
 
-    let existing: Option<(
-        String,
-        String,
-        i64,
-        i64,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<i64>,
-    )> = sqlx::query_as(
+    let existing: Option<ExistingRow> = sqlx::query_as(
         "SELECT f.id, f.track_id, f.size_bytes, f.mtime, f.fingerprint, \
-         t.title, t.artist, t.album, f.unavailable_at \
+         f.duration_ms, t.title, t.artist, t.album, f.unavailable_at \
          FROM file_sources f LEFT JOIN logical_tracks t ON t.id = f.track_id \
          WHERE f.root_path = ? AND f.rel_path = ?",
     )
@@ -653,12 +1006,43 @@ async fn scan_file(
     .await
     .map_err(|e| format!("db lookup {rel}: {e}"))?;
 
+    // Cue interception (change: cue-segment-tracks): a non-split cue
+    // sidecar describing this file segments it instead of single-track
+    // indexing. `Ok(None)` means the cue's offsets the file cannot
+    // supply — fall through to single-track indexing. Its idempotency
+    // lives in segment_cue_file.
+    if let Some(crate::cuesheet::CueParse::Segment {
+        segments,
+        album_title,
+        album_performer,
+        ..
+    }) = cue
+    {
+        if let Some(outcome) = segment_cue_file(
+            pool,
+            root,
+            rel,
+            path,
+            size,
+            mtime,
+            existing.as_ref(),
+            segments,
+            album_title.as_deref(),
+            album_performer.as_deref(),
+        )
+        .await?
+        {
+            return Ok(outcome);
+        }
+    }
+
     if let Some((
         id,
         track_id,
         old_size,
         old_mtime,
         old_fp,
+        _old_duration,
         track_title,
         track_artist,
         track_album,
@@ -716,13 +1100,36 @@ async fn scan_file(
         .bind(mtime)
         .bind(fingerprint)
         .bind(probed.duration_ms)
-        .bind(probed.format)
-        .bind(probed.encoding)
+        .bind(probed.format.as_deref())
+        .bind(probed.encoding.as_deref())
         .bind(probed.bitrate)
-        .bind(id)
+        .bind(&id)
         .execute(pool)
         .await
         .map_err(|e| format!("db update {rel}: {e}"))?;
+        // A source whose track association is gone (previously segmented,
+        // cue now absent — change: cue-segment-tracks) re-derives as a
+        // single track: retire the stale segments, create one track and
+        // reattach. Non-cue files always carry a track_id, so this is
+        // the exceptional path.
+        let track_id = match track_id {
+            Some(t) => t,
+            None => {
+                sqlx::query("DELETE FROM track_segments WHERE file_source_id = ?")
+                    .bind(&id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| format!("db retire segments {rel}: {e}"))?;
+                let new_track = insert_provisional_track(pool, &probed, rel).await?;
+                sqlx::query("UPDATE file_sources SET track_id = ? WHERE id = ?")
+                    .bind(&new_track)
+                    .bind(&id)
+                    .execute(pool)
+                    .await
+                    .map_err(|e| format!("db reattach {rel}: {e}"))?;
+                new_track
+            }
+        };
         // Backfill metadata the logical track does not have yet (an
         // existing value is never overwritten): title/artist/album/genre/
         // year plus MBID identities. This is also how legacy NULL-title
@@ -766,29 +1173,9 @@ async fn scan_file(
     let fp_path = path.to_path_buf();
     let fingerprint = run_blocking(move || sampled_fingerprint(&fp_path)).await?;
     let source_id = Uuid::new_v4().to_string();
-    let track_id = Uuid::new_v4().to_string();
     // Provisional logical track first (FK on file_sources.track_id);
     // dedupe (2.3) consolidates tracks afterwards.
-    sqlx::query(
-        "INSERT INTO logical_tracks (id, artist, album, title, genre, year, \
-         recording_mbid, artist_mbid, release_mbid, release_group_mbid, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&track_id)
-    .bind(probed.artist.as_deref())
-    .bind(probed.album.as_deref())
-    .bind(probed.title.as_deref())
-    .bind(probed.genre.as_deref())
-    .bind(probed.year)
-    .bind(probed.recording_mbid.as_deref())
-    .bind(probed.artist_mbid.as_deref())
-    .bind(probed.release_mbid.as_deref())
-    .bind(probed.release_group_mbid.as_deref())
-    .bind(now_ms())
-    .bind(now_ms())
-    .execute(pool)
-    .await
-    .map_err(|e| format!("db track insert {rel}: {e}"))?;
+    let track_id = insert_provisional_track(pool, &probed, rel).await?;
     let insert_res = sqlx::query(
         "INSERT INTO file_sources (id, track_id, root_path, rel_path, format, encoding, bitrate, \
          size_bytes, mtime, fingerprint, duration_ms, added_at) \
@@ -1452,6 +1839,271 @@ mod tests {
         let small_sampled = sampled_fingerprint(&root_a.join("one.flac")).unwrap();
         let small_full = full_fingerprint(&root_a.join("one.flac")).unwrap();
         assert_eq!(small_sampled, small_full);
+    }
+
+    // ------------------------------------------------ cue segmentation
+
+    /// Scan fixture for cue tests (change: cue-segment-tracks): a temp
+    /// root + pool, scanned on demand.
+    struct CueFixture {
+        dir: PathBuf,
+        pool: SqlitePool,
+        root: PathBuf,
+    }
+    impl CueFixture {
+        async fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("locast-{tag}-{}", Uuid::new_v4()));
+            let root = dir.join("music");
+            fs::create_dir_all(&root).unwrap();
+            let pool = crate::db::connect(dir.join("cue.db").to_str().unwrap())
+                .await
+                .unwrap();
+            Self { dir, pool, root }
+        }
+        async fn scan(&self) {
+            let roots = vec![RootConfig {
+                path: self.root.clone(),
+                kind: crate::config::RootKind::Local,
+                watcher: WatcherMode::Off,
+                poll_interval_secs: 300,
+            }];
+            scan_all_roots(
+                &self.pool,
+                &roots,
+                &crate::config::EnrichmentConfig::default(),
+                None,
+            )
+            .await;
+        }
+    }
+
+    /// One file, three tracks (0s / 3s / 6s) — the non-split pattern.
+    const CUE_3TRACK: &str = "\
+PERFORMER \"Test Artist\"
+TITLE \"Test Album\"
+FILE \"Album.flac\" WAVE
+  TRACK 01 AUDIO
+    TITLE \"Song One\"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE \"Song Two\"
+    INDEX 01 00:03:00
+  TRACK 03 AUDIO
+    TITLE \"Song Three\"
+    INDEX 01 00:06:00
+";
+
+    /// Per-track FILE entries — the already-split pattern (ignored).
+    const CUE_SPLIT: &str = "\
+PERFORMER \"Test Artist\"
+TITLE \"Split Album\"
+FILE \"01. Song A.flac\" WAVE
+  TRACK 01 AUDIO
+    TITLE \"Song A\"
+    INDEX 01 00:00:00
+FILE \"02. Song B.flac\" WAVE
+  TRACK 02 AUDIO
+    TITLE \"Song B\"
+    INDEX 01 00:00:00
+";
+
+    /// A 10s whole-album file plus its three-track cue.
+    async fn non_split_fixture(tag: &str) -> CueFixture {
+        let f = CueFixture::new(tag).await;
+        make_audio_full(&f.root.join("Album.flac"), "Album", "Test Artist", "Test Album", 10);
+        fs::write(f.root.join("Album.cue"), CUE_3TRACK).unwrap();
+        f
+    }
+
+    /// Segment rows (title, artist, start, end) ordered by start.
+    async fn segment_rows(pool: &SqlitePool) -> Vec<(Option<String>, Option<String>, i64, i64)> {
+        sqlx::query_as(
+            "SELECT t.title, t.artist, s.start_ms, s.end_ms FROM track_segments s \
+             JOIN logical_tracks t ON t.id = s.track_id ORDER BY s.start_ms",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cue_non_split_album_indexes_as_segments() {
+        let f = non_split_fixture("cueseg").await;
+        f.scan().await;
+
+        let segs = segment_rows(&f.pool).await;
+        assert_eq!(segs.len(), 3, "one track per cue track");
+        assert_eq!(segs[0].0.as_deref(), Some("Song One"));
+        assert_eq!(segs[0].1.as_deref(), Some("Test Artist"), "cue album PERFORMER");
+        assert_eq!(segs[0].2, 0);
+        assert_eq!(segs[0].3, 3000, "ends at the next track's start");
+        assert_eq!(segs[1].0.as_deref(), Some("Song Two"));
+        assert_eq!(segs[1].2, 3000);
+        assert_eq!(segs[1].3, 6000);
+        assert_eq!(segs[2].0.as_deref(), Some("Song Three"));
+        assert_eq!(segs[2].2, 6000);
+        assert!(segs[2].3 > 6000, "final segment ends at the file duration");
+
+        // The album file is detached from any single track.
+        let detached: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM file_sources WHERE track_id IS NULL AND rel_path = 'Album.flac'",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(detached.0, 1, "the non-split file carries a NULL track_id");
+        // No whole-album (giant) single track was created.
+        let total_tracks: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM logical_tracks")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(total_tracks.0, 3, "only the three segment tracks exist");
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cue_per_track_files_are_ignored() {
+        let f = CueFixture::new("cuesplit").await;
+        make_audio_full(&f.root.join("01. Song A.flac"), "Song A", "Test Artist", "Split Album", 2);
+        make_audio_full(&f.root.join("02. Song B.flac"), "Song B", "Test Artist", "Split Album", 2);
+        fs::write(f.root.join("Split.cue"), CUE_SPLIT).unwrap();
+        f.scan().await;
+
+        // Both files index as ordinary single tracks; the cue segments nothing.
+        let segs = segment_rows(&f.pool).await;
+        assert!(segs.is_empty(), "a per-track-FILE cue must not segment");
+        let tracks: Vec<(String,)> = sqlx::query_as(
+            "SELECT t.title FROM logical_tracks t JOIN file_sources s ON s.track_id = t.id ORDER BY t.title",
+        )
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(tracks.len(), 2, "two single tracks");
+        assert_eq!(tracks[0].0, "Song A");
+        assert_eq!(tracks[1].0, "Song B");
+        let attached: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM file_sources WHERE track_id IS NOT NULL")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(attached.0, 2);
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cue_uncued_long_file_stays_single_track() {
+        let f = CueFixture::new("cueuncued").await;
+        // A 12s file with no cue: indexed as one track (live sets / mixes).
+        make_audio_full(&f.root.join("Live Set.flac"), "Live Set", "Test Artist", "Live", 12);
+        f.scan().await;
+
+        let segs = segment_rows(&f.pool).await;
+        assert!(segs.is_empty(), "no cue, no segmentation");
+        let tracks: Vec<(i64,)> = sqlx::query_as(
+            "SELECT s.duration_ms FROM file_sources s JOIN logical_tracks t ON t.id = s.track_id",
+        )
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(tracks.len(), 1, "one single track");
+        assert!(tracks[0].0 > 11000, "the long file indexes whole");
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cue_malformed_falls_back_to_single_track() {
+        let f = CueFixture::new("cuebad").await;
+        make_audio_full(&f.root.join("Live.flac"), "Live", "Test Artist", "Live", 8);
+        // Bad INDEX frame (ss >= 60): unparseable.
+        fs::write(
+            f.root.join("Live.cue"),
+            "FILE \"Live.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 01 99:99:99\n",
+        )
+        .unwrap();
+        f.scan().await;
+
+        let segs = segment_rows(&f.pool).await;
+        assert!(segs.is_empty(), "a malformed cue must not segment");
+        let attached: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM file_sources WHERE track_id IS NOT NULL AND rel_path = 'Live.flac'",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(attached.0, 1, "the file indexes as a single track");
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cue_migration_supersedes_existing_single_track() {
+        // The production migration shape: a whole-album file already
+        // indexed as one track, then a cue appears; a rescan must segment
+        // it and retire the giant track (sourceless, history row intact).
+        let f = CueFixture::new("cuemig").await;
+        make_audio_full(&f.root.join("Album.flac"), "Album", "Test Artist", "Test Album", 10);
+        f.scan().await;
+        let giant: (String,) = sqlx::query_as(
+            "SELECT track_id FROM file_sources WHERE rel_path = 'Album.flac'",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM track_segments")
+            .fetch_one(&f.pool).await.unwrap().0 == 0);
+
+        // The cue shows up after the fact.
+        fs::write(f.root.join("Album.cue"), CUE_3TRACK).unwrap();
+        f.scan().await;
+
+        let segs = segment_rows(&f.pool).await;
+        assert_eq!(segs.len(), 3, "rescan re-derives the album into segments");
+        let detached: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM file_sources WHERE track_id IS NULL AND rel_path = 'Album.flac'",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(detached.0, 1, "the source is detached from the giant track");
+        // The giant track is sourceless (retired) but its row survives.
+        let giant_sources: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM file_sources WHERE track_id = ?",
+        )
+        .bind(&giant.0)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(giant_sources.0, 0, "the superseded giant track has no sources");
+        let giant_row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM logical_tracks WHERE id = ?")
+            .bind(&giant.0)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(giant_row.0, 1, "history row intact (not deleted)");
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cue_rescan_is_idempotent() {
+        let f = non_split_fixture("cueidem").await;
+        f.scan().await;
+        let first: Vec<(String,)> = sqlx::query_as("SELECT track_id FROM track_segments ORDER BY start_ms")
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 3);
+
+        // Second scan: unchanged + already segmented → no-op, same ids.
+        f.scan().await;
+        let second: Vec<(String,)> = sqlx::query_as("SELECT track_id FROM track_segments ORDER BY start_ms")
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(first, second, "rescan must not churn segment ids");
+        let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM logical_tracks")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(total.0, 3, "no duplicate tracks");
+        std::fs::remove_dir_all(&f.dir).ok();
     }
 
     /// Untagged 2s sine-wave flac (no metadata at all).
