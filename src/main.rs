@@ -719,6 +719,7 @@ async fn main() -> anyhow::Result<()> {
         .with_registry(pool.clone())
         .with_fill_lane(cfg.cache.fill_concurrency.max(1))
         .with_watermark(cfg.cache.watermark_pct)
+        .with_disk_reserve(cfg.transcode.disk_reserve_mb.saturating_mul(1024 * 1024))
         .with_freeze_roots(
             cfg.library_roots
                 .iter()

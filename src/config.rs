@@ -285,6 +285,13 @@ pub struct TranscodeConfig {
     pub cache_dir: PathBuf,
     #[serde(default = "default_cache_max_mb")]
     pub cache_max_mb: u64,
+    /// Disk free-space floor for the cache filesystem (change:
+    /// cache-headroom-guard): pressure eviction runs when free space
+    /// drops below this reserve, regardless of the byte cap — a full
+    /// disk endangers the database and every surface. 0 disables the
+    /// guard (byte cap only).
+    #[serde(default = "default_disk_reserve_mb")]
+    pub disk_reserve_mb: u64,
     /// Whole-file transcode timeout: a hung ffmpeg is killed after this
     /// long so it can never leak a concurrency permit (task 5.4).
     #[serde(default = "default_transcode_timeout_secs")]
@@ -380,6 +387,9 @@ fn default_cache_dir() -> PathBuf {
 }
 fn default_cache_max_mb() -> u64 {
     10_240
+}
+fn default_disk_reserve_mb() -> u64 {
+    2_048
 }
 
 /// Sequencer tuning (design.md Decision 6 defaults + Decision 14 config
@@ -828,6 +838,7 @@ fn default_transcode() -> TranscodeConfig {
         concurrency: default_concurrency(),
         cache_dir: default_cache_dir(),
         cache_max_mb: default_cache_max_mb(),
+        disk_reserve_mb: default_disk_reserve_mb(),
         timeout_secs: default_transcode_timeout_secs(),
     }
 }

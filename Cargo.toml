@@ -9,6 +9,10 @@ anyhow = "1"
 argon2 = "0.6"
 data-encoding = "2"
 hmac = "0.13"
+# statvfs for the cache disk-headroom guard (change: cache-headroom-guard):
+# already compiled transitively; declared directly so the free-space probe
+# needs no shell-out. Used only by src/stream.rs.
+libc = "0.2"
 qrcode = "0.15"
 # RNG: rand 0.10 (rand_core 0.10 underneath; no direct rand_core use left).
 # OsRng no longer exists in that generation — OS entropy comes from

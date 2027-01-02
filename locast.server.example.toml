@@ -42,7 +42,16 @@ cookie_secure = true
 # Default cache_dir is the relative "cache/transcode" — set it explicitly so
 # the warm set lands on the server-local-disk volume.
 cache_dir = "/app/cache"
+# Headroom rule: cache_max_mb + disk_reserve_mb + DB/backup/spool headroom
+# must fit the cache filesystem's free space — the byte cap alone does not
+# know how full the disk is (change: cache-headroom-guard). The 20 GB value
+# below assumes a disk with real headroom; on a small server-local disk
+# (e.g. 50 GB total) size this well under the free space instead.
 cache_max_mb = 20480
+# Disk free-space floor: pressure eviction also runs when the cache
+# filesystem's free space drops below this reserve, regardless of the byte
+# cap (0 disables). Default 2048.
+disk_reserve_mb = 2048
 
 [backup]
 dir = "/app/backups"

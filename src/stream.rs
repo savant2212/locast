@@ -78,6 +78,26 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
+/// Filesystem free bytes for `path` via `statvfs`: `f_bavail * f_frsize`
+/// — the space available to unprivileged processes (not the root-only
+/// reserve in `f_bfree`). Backs the disk-headroom guard (change:
+/// cache-headroom-guard, design Decision 2); stored on the cache as an
+/// injectable probe so tests drive it with fake values.
+fn statvfs_free_bytes(path: &Path) -> std::io::Result<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: c_path is NUL-terminated; statvfs writes into the zeroed
+    // struct and returns 0 on success (errno otherwise).
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stats) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((stats.f_bavail as u64) * (stats.f_frsize as u64))
+}
+
 // ------------------------------------------------------------ source choice
 
 /// The chosen source plus its cache-key fingerprint.
@@ -325,6 +345,14 @@ pub struct StreamCache {
     /// Retention-scoring inputs (task 4.2): ranked eviction needs these
     /// **and** a registry; without either the cache falls back to LRU.
     retention: Option<(crate::config::CacheConfig, crate::config::SequencerConfig)>,
+    /// Disk free-space floor in bytes (change: cache-headroom-guard):
+    /// pressure eviction also runs when the cache filesystem's free space
+    /// drops below this, regardless of the byte cap. 0 = disabled (byte
+    /// cap only, legacy).
+    disk_reserve_bytes: u64,
+    /// Free-space probe for the disk guard (design Decision 2): injectable
+    /// so tests drive fake values; the default stats the cache dir.
+    free_probe: Arc<dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync>,
 }
 
 impl StreamCache {
@@ -391,6 +419,8 @@ impl StreamCache {
             watermark_pct: 100,
             freeze_roots: Vec::new(),
             retention: None,
+            disk_reserve_bytes: 0,
+            free_probe: Arc::new(statvfs_free_bytes),
         };
         cache.enforce_limit();
         Ok(cache)
@@ -438,6 +468,25 @@ impl StreamCache {
         seq_cfg: crate::config::SequencerConfig,
     ) -> Self {
         self.retention = Some((cache_cfg, seq_cfg));
+        self
+    }
+
+    /// Disk free-space floor in bytes (change: cache-headroom-guard):
+    /// `[transcode] disk_reserve_mb`. Pressure eviction runs when the
+    /// cache filesystem's free space drops below this, regardless of the
+    /// byte cap and regardless of the degraded freeze. 0 = disabled.
+    pub fn with_disk_reserve(mut self, bytes: u64) -> Self {
+        self.disk_reserve_bytes = bytes;
+        self
+    }
+
+    /// Override the disk guard's free-space probe (design Decision 2):
+    /// tests inject fake values; production keeps the statvfs default.
+    pub fn with_free_space_probe(
+        mut self,
+        probe: impl Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
+    ) -> Self {
+        self.free_probe = Arc::new(probe);
         self
     }
 
@@ -731,28 +780,83 @@ impl StreamCache {
         self.enforce_lru(self.max_bytes)
     }
 
-    /// Pressure-driven ranked eviction (change: degraded-mode-caching,
+    /// Pressure enforcement on cache activity (job completions, startup):
+    /// the **disk-headroom guard** (change: cache-headroom-guard) runs
+    /// first and is NOT subject to the degraded freeze — a full disk makes
+    /// SQLite unwritable and kills every surface, degraded mode included;
+    /// then the byte-watermark ranked eviction (change:
+    /// degraded-mode-caching, task 4.2). The guard's victims are deleted
+    /// before the watermark pass snapshots, so the merged lists never
+    /// overlap.
+    pub async fn enforce_pressure(&self) -> Vec<(String, PathBuf)> {
+        let mut victims = self.enforce_disk_guard().await;
+        victims.extend(self.enforce_watermark().await);
+        victims
+    }
+
+    /// Disk-headroom guard (change: cache-headroom-guard, design
+    /// Decisions 1/3): when the cache filesystem's free space drops below
+    /// the configured reserve, evict (ranked, plain LRU without
+    /// registry+retention) until projected free space is back above the
+    /// reserve — i.e. until cache bytes dropped by at least
+    /// `reserve - free`. Best-effort against pins: whatever cannot be
+    /// evicted is retried on the next cache activity (a request never
+    /// fails because of the guard). Probe failure is fail-open (guard
+    /// skipped this round; the byte cap still applies).
+    async fn enforce_disk_guard(&self) -> Vec<(String, PathBuf)> {
+        if self.disk_reserve_bytes == 0 {
+            return Vec::new();
+        }
+        let free = match (self.free_probe)(&self.dir) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "cache disk guard: free-space probe failed; guard skipped this round"
+                );
+                return Vec::new();
+            }
+        };
+        if free >= self.disk_reserve_bytes {
+            return Vec::new();
+        }
+        let total = self.total_size();
+        if total == 0 {
+            return Vec::new();
+        }
+        let shortfall = self.disk_reserve_bytes - free;
+        // Evict down to (total - shortfall): projected free back at/above reserve.
+        let stop_total = total.saturating_sub(shortfall);
+        tracing::info!(
+            free,
+            reserve = self.disk_reserve_bytes,
+            shortfall,
+            total,
+            stop_total,
+            "cache disk guard: free space below reserve; evicting"
+        );
+        if let (Some(pool), Some((cache_cfg, seq_cfg))) =
+            (self.registry.clone(), self.retention.clone())
+        {
+            self.evict_ranked(pool, &cache_cfg, &seq_cfg, stop_total).await
+        } else {
+            self.enforce_lru(stop_total)
+        }
+    }
+
+    /// Byte-watermark pressure eviction (change: degraded-mode-caching,
     /// task 4.2, design Decision 5): when warm bytes exceed the
     /// **watermark** (percent of `max_bytes`), evict **ascending retention
     /// score** until back under the watermark — the gap between watermark
     /// and cap is the hysteresis that prevents boundary flapping.
     ///
-    /// - **Per-track granularity:** a track's artifacts leave as a unit
-    ///   (all-or-nothing marking; a claim slipping in mid-group restores
-    ///   the already-marked members).
-    /// - **Hard pins:** any user's queue membership, a live serve refcount,
-    ///   or an in-flight job pins the whole track regardless of score.
-    /// - **Tie-break:** equal scores evict the larger track first
-    ///   (reclaim space faster), then the id (determinism).
-    /// - **Fallback:** without registry+retention config (or on any DB
-    ///   failure), plain LRU at the same watermark threshold.
-    ///
-    /// Returns the evicted `(key, path)` pairs for registry mirroring.
-    pub async fn enforce_pressure(&self) -> Vec<(String, PathBuf)> {
-        // Freeze (task 5.2, design Decision 6): while any of the cache's
-        // roots is degraded the cached set is the life raft — evicting
-        // during an outage amputates degraded-mode coverage. Pressure
-        // re-triggers on recovery (the next job completion).
+    /// Subject to the degraded freeze (task 5.2, design Decision 6): while
+    /// any of the cache's roots is Degraded the cached set is the life
+    /// raft — evicting during an outage amputates degraded-mode coverage.
+    /// Pressure re-triggers on recovery (the next job completion). The
+    /// disk guard in [`StreamCache::enforce_pressure`] is NOT frozen —
+    /// see change cache-headroom-guard.
+    async fn enforce_watermark(&self) -> Vec<(String, PathBuf)> {
         if self
             .freeze_roots
             .iter()
@@ -766,7 +870,29 @@ impl StreamCache {
         else {
             return self.enforce_lru(threshold);
         };
+        self.evict_ranked(pool, &cache_cfg, &seq_cfg, threshold).await
+    }
 
+    /// Shared ranked-eviction machinery (task 4.2): evict unpinned,
+    /// unqueued track groups in **ascending retention score** order
+    /// (ties: larger track first, then id) until Ready bytes are at or
+    /// under `stop_total`.
+    ///
+    /// - **Per-track granularity:** a track's artifacts leave as a unit
+    ///   (all-or-nothing marking; a claim slipping in mid-group restores
+    ///   the already-marked members).
+    /// - **Hard pins:** any user's queue membership, a live serve refcount,
+    ///   or an in-flight job pins the whole track regardless of score.
+    /// - **Fallback:** on any DB failure, plain LRU at the same stop point.
+    ///
+    /// Returns the evicted `(key, path)` pairs for registry mirroring.
+    async fn evict_ranked(
+        &self,
+        pool: SqlitePool,
+        cache_cfg: &crate::config::CacheConfig,
+        seq_cfg: &crate::config::SequencerConfig,
+        stop_total: u64,
+    ) -> Vec<(String, PathBuf)> {
         // Queue membership pins: any user, any state (playing/upcoming).
         let queued: HashSet<String> =
             match sqlx::query_as::<_, (String,)>("SELECT DISTINCT track_id FROM queue_items")
@@ -776,7 +902,7 @@ impl StreamCache {
                 Ok(rows) => rows.into_iter().map(|(id,)| id).collect(),
                 Err(e) => {
                     tracing::warn!(error = %e, "eviction: queue-pin query failed; LRU fallback");
-                    return self.enforce_lru(threshold);
+                    return self.enforce_lru(stop_total);
                 }
             };
 
@@ -822,7 +948,7 @@ impl StreamCache {
                 }
             }
         }
-        if total <= threshold {
+        if total <= stop_total {
             return Vec::new();
         }
         groups.retain(|gid, _| !pinned.contains(gid) && !queued.contains(gid));
@@ -839,7 +965,7 @@ impl StreamCache {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(error = %e, "eviction: scoring failed; LRU fallback");
-                return self.enforce_lru(threshold);
+                return self.enforce_lru(stop_total);
             }
         };
         let score_of: HashMap<String, f64> =
@@ -855,13 +981,13 @@ impl StreamCache {
                 .then(a.id.cmp(&b.id))
         });
 
-        // Evict groups until back under the threshold. All-or-nothing
+        // Evict groups until back under the stop point. All-or-nothing
         // marking: a claim slipping in mid-group restores the members
         // already marked (the track leaves as a unit or not at all).
         let mut victims: Vec<(String, PathBuf)> = Vec::new();
         let mut remaining = total;
         'outer: for g in &candidates {
-            if remaining <= threshold {
+            if remaining <= stop_total {
                 break;
             }
             let mut marked: Vec<(String, PathBuf, u64, Arc<Entry>)> = Vec::new();
@@ -890,8 +1016,8 @@ impl StreamCache {
             tracing::info!(
                 victims = victims.len(),
                 remaining,
-                threshold,
-                "ranked eviction: warm set back under the watermark"
+                stop_total,
+                "ranked eviction: warm set back under the stop point"
             );
         }
         victims
@@ -1078,7 +1204,8 @@ impl StreamCache {
         Some(ServeTicket::new(entry))
     }
 
-    #[cfg(test)]
+    /// Total Ready bytes across all entries (LRU timestamp ordering
+    /// input for eviction; also the disk guard's starting point).
     fn total_size(&self) -> u64 {
         let entries = self.entries.lock().unwrap();
         let mut total = 0;
@@ -1812,6 +1939,192 @@ mod tests {
         crate::indexer::set_health_for_test(&dir.join("music"), crate::indexer::RootHealth::Ok);
         assert_eq!(cache.enforce_pressure().await.len(), 1);
         assert!(!p.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ------------------------------------------------ disk headroom guard
+
+    /// Cache with a disk reserve and a fake free-space probe (change:
+    /// cache-headroom-guard, design Decision 2). The cap is huge so the
+    /// guard is the only eviction trigger.
+    fn guard_cache(dir: &Path, reserve: u64, free: u64) -> Arc<StreamCache> {
+        Arc::new(
+            StreamCache::new(dir, 1_000_000, 2, "opus", "ogg", 600)
+                .unwrap()
+                .with_disk_reserve(reserve)
+                .with_free_space_probe(move |_| Ok(free)),
+        )
+    }
+
+    /// Like `seed_artifact` but with an explicit LRU timestamp so
+    /// guard/LRU victim order is deterministic.
+    fn seed_artifact_at(
+        cache: &StreamCache,
+        dir: &Path,
+        track: &str,
+        rung: u32,
+        size: u64,
+        last_access: u64,
+    ) -> PathBuf {
+        let key = StreamCache::key(track, rung, &"ab".repeat(32));
+        let p = dir.join(format!("{key}.ogg"));
+        std::fs::write(&p, vec![0u8; size as usize]).unwrap();
+        cache.insert_ready_entry(&key, p.clone(), size, last_access);
+        p
+    }
+
+    #[tokio::test]
+    async fn disk_guard_evicts_under_cap_by_lru_when_free_below_reserve() {
+        // Reserve 1000, probe: 400 free ⇒ shortfall 600. Three 400B
+        // tracks (total 1200) ⇒ stop at 600: the two coldest go.
+        let dir = std::env::temp_dir().join(format!("locast-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = guard_cache(&dir, 1000, 400);
+        seed_artifact_at(&cache, &dir, "cold", 192, 400, 100);
+        seed_artifact_at(&cache, &dir, "mid", 256, 400, 200);
+        let warm = seed_artifact_at(&cache, &dir, "warm", 192, 400, 300);
+
+        let victims = cache.enforce_pressure().await;
+        assert_eq!(victims.len(), 2, "evict down to total - shortfall");
+        assert_eq!(cache.total_size(), 400, "stop at the guard's target");
+        assert!(warm.exists(), "warmest survives");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn disk_guard_idle_when_free_at_or_above_reserve() {
+        let dir = std::env::temp_dir().join(format!("locast-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = guard_cache(&dir, 1000, 5000);
+        seed_artifact_at(&cache, &dir, "a", 192, 400, 100);
+        assert!(cache.enforce_pressure().await.is_empty(), "guard idle above reserve");
+        assert_eq!(cache.total_size(), 400);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn disk_guard_fires_while_root_degraded() {
+        // Design Decision 3: a full disk makes SQLite unwritable and kills
+        // every surface — the guard outranks the life-raft freeze (the
+        // byte-watermark path stays frozen, over budget).
+        let dir = std::env::temp_dir().join(format!("locast-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::db::connect(dir.join("g.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let cache = Arc::new(
+            StreamCache::new(&dir, 100, 2, "opus", "ogg", 600)
+                .unwrap()
+                .with_registry(pool.clone())
+                .with_watermark(50)
+                .with_freeze_roots(vec![dir.join("music")])
+                .with_disk_reserve(1000)
+                .with_free_space_probe(|_| Ok(400)),
+        );
+        // 80B over the 50% watermark, yet the guard must still act.
+        let p = seed_artifact(&cache, &dir, "cold", 192, 80);
+        crate::indexer::set_health_for_test(
+            &dir.join("music"),
+            crate::indexer::RootHealth::Degraded,
+        );
+        let victims = cache.enforce_pressure().await;
+        assert_eq!(victims.len(), 1, "guard fires; watermark stays frozen");
+        assert!(!p.exists());
+        crate::indexer::set_health_for_test(&dir.join("music"), crate::indexer::RootHealth::Ok);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn disk_guard_stops_at_pins_best_effort() {
+        // Reserve 1000, probe: 400 free ⇒ shortfall 600 > total 500 ⇒
+        // stop point 0: evict everything unpinned; the live-serve claim
+        // survives and the guard retries on the next activity.
+        let dir = std::env::temp_dir().join(format!("locast-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = guard_cache(&dir, 1000, 400);
+        let held_key = StreamCache::key("held", 192, &"ab".repeat(32));
+        seed_artifact_at(&cache, &dir, "held", 192, 400, 100);
+        let free_p = seed_artifact_at(&cache, &dir, "free", 256, 100, 200);
+        let (ticket, _, _) = cache.try_claim_ready(&held_key).expect("claim held");
+
+        let victims = cache.enforce_pressure().await;
+        assert_eq!(victims.len(), 1, "only the unpinned track goes");
+        assert!(!free_p.exists());
+        assert!(dir.join(format!("{held_key}.ogg")).exists(), "pinned survives");
+        drop(ticket); // release the refcount
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn disk_guard_probe_failure_skips_round() {
+        // Fail-open (design Decision 2): a broken probe must not wedge
+        // eviction or fail anything — the byte cap still applies.
+        let dir = std::env::temp_dir().join(format!("locast-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = StreamCache::new(&dir, 1_000_000, 2, "opus", "ogg", 600)
+            .unwrap()
+            .with_disk_reserve(1000)
+            .with_free_space_probe(|_| {
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "boom"))
+            });
+        seed_artifact_at(&cache, &dir, "a", 192, 400, 100);
+        assert!(
+            cache.enforce_pressure().await.is_empty(),
+            "probe failure: guard skipped, no panic"
+        );
+        assert_eq!(cache.total_size(), 400);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn disk_guard_disabled_when_reserve_zero() {
+        // Default caches never statvfs: reserve 0 short-circuits before
+        // the probe runs.
+        let dir = std::env::temp_dir().join(format!("locast-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = StreamCache::new(&dir, 1_000_000, 2, "opus", "ogg", 600)
+            .unwrap()
+            .with_free_space_probe(|_| panic!("probe must not run when reserve is 0"));
+        seed_artifact_at(&cache, &dir, "a", 192, 400, 100);
+        assert!(cache.enforce_pressure().await.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn disk_guard_ranked_path_follows_scores() {
+        // Guard with registry + retention uses the ranked machinery:
+        // ascending score, stop at total - shortfall. Reserve 1000,
+        // probe: 400 free ⇒ shortfall 600; three 400B tracks (total
+        // 1200) ⇒ stop at 600: cold + hot go, fresh survives.
+        let dir = std::env::temp_dir().join(format!("locast-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::db::connect(dir.join("h.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let user = crate::auth::create_user(&pool, "guard-user", "user")
+            .await
+            .unwrap();
+        let cfg = crate::config::Config::default();
+        let cache = Arc::new(
+            StreamCache::new(&dir, 1_000_000, 2, "opus", "ogg", 600)
+                .unwrap()
+                .with_registry(pool.clone())
+                .with_retention(cfg.cache, cfg.sequencer)
+                .with_disk_reserve(1000)
+                .with_free_space_probe(|_| Ok(400)),
+        );
+        seed_score_track(&pool, &user, "cold", 400, 0).await;
+        seed_score_track(&pool, &user, "hot", 400, 3).await;
+        seed_score_track(&pool, &user, "fresh", 1, 0).await;
+        let cold = seed_artifact(&cache, &dir, "cold", 192, 400);
+        let hot = seed_artifact(&cache, &dir, "hot", 192, 400);
+        let fresh = seed_artifact(&cache, &dir, "fresh", 192, 400);
+
+        let victims = cache.enforce_pressure().await;
+        assert_eq!(victims.len(), 2, "lowest two scores go");
+        assert!(!cold.exists() && !hot.exists());
+        assert!(fresh.exists(), "highest score survives");
+        assert_eq!(cache.total_size(), 400);
         std::fs::remove_dir_all(&dir).ok();
     }
 
