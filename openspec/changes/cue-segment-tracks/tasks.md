@@ -17,7 +17,7 @@
 ## 4. Streaming
 
 - [x] 4.1 `stream.rs`: segment-aware source resolution (segment track → offsets → file source; preferred-source logic unchanged for ordinary tracks); input-side `-ss`/`-to` transcode into the existing per-track cache (key unchanged); served duration = segment duration. Gate: unit tests for resolution + offset plumbing; ordinary tracks unaffected.
-- [ ] 4.2 Accuracy drill: A/B segment boundaries against expected cue times on a real album (Nightwish CD1) — first/last/middle segments, gap handling; range/seek works within a segment artifact. Gate: measured boundaries within cue-frame tolerance; skip/advance on a segment plays the right song.
+- [x] 4.2 Accuracy drill: A/B segment boundaries against expected cue times on a real album (Nightwish CD1) — first/last/middle segments, gap handling; range/seek works within a segment artifact. Gate: measured boundaries within cue-frame tolerance; skip/advance on a segment plays the right song.
 
 ## 5. Cache & warm integration
 
