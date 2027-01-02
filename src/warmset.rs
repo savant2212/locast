@@ -368,7 +368,9 @@ impl FillService {
 
 /// Resolve the preferred source for `track_id` from **catalog state
 /// alone** — no filesystem access. `None` when the track has no
-/// available source. Reachability is the callers' business: fill checks
+/// available source. Segment-aware (change: cue-segment-tracks):
+/// segment tracks resolve to their shared album file with the cue
+/// offsets attached. Reachability is the callers' business: fill checks
 /// root health + file presence itself (task 5.2 freeze); the queue-head
 /// pre-warm hook checks file presence via [`resolve_source`].
 pub async fn resolve_choice(
@@ -376,19 +378,7 @@ pub async fn resolve_choice(
     local_roots: &[String],
     track_id: &str,
 ) -> Option<crate::stream::SourceChoice> {
-    let by_track =
-        crate::dedupe::sources_for_tracks(pool, &[track_id.to_string()], local_roots).await;
-    let chosen = crate::dedupe::preferred_source(
-        by_track.get(track_id).map(|v| v.as_slice()).unwrap_or_default(),
-    )
-    .cloned()?;
-    let abs_path = std::path::Path::new(&chosen.root_path).join(&chosen.rel_path);
-    let version = crate::stream::source_version(&chosen);
-    Some(crate::stream::SourceChoice {
-        info: chosen,
-        abs_path,
-        source_version: version,
-    })
+    crate::stream::resolve_playback_choice(pool, local_roots, track_id).await
 }
 
 /// [`resolve_choice`] plus the reachability check: `None` when the file
@@ -653,6 +643,7 @@ mod tests {
             info: chosen,
             abs_path: f.root.join("a0.wav"),
             source_version: version.clone(),
+            segment: None,
         };
         let key = crate::stream::StreamCache::key("t0", 64, &version);
         let t0 = Instant::now();

@@ -106,6 +106,51 @@ pub struct SourceChoice {
     pub info: SourceInfo,
     pub abs_path: PathBuf,
     pub source_version: String,
+    /// Segment slice (start_ms, end_ms) when the track is a cue segment
+    /// of a shared album file (change: cue-segment-tracks); the
+    /// transcode input-seeks to this window. `None` for ordinary
+    /// whole-file tracks.
+    pub segment: Option<(i64, i64)>,
+}
+
+/// [`SourceChoice`] for an already-resolved source (change:
+/// cue-segment-tracks): absolute path + cache-key fingerprint.
+fn build_choice(info: SourceInfo, segment: Option<(i64, i64)>) -> SourceChoice {
+    let abs_path = Path::new(&info.root_path).join(&info.rel_path);
+    let source_version = source_version(&info);
+    SourceChoice {
+        info,
+        abs_path,
+        source_version,
+        segment,
+    }
+}
+
+/// Playback source resolution shared by the serve path and the warm
+/// paths (change: cue-segment-tracks): ordinary tracks via the
+/// preferred-source order; segment tracks via their shared album file
+/// with the cue offsets attached. `None` = no playable source.
+pub async fn resolve_playback_choice(
+    pool: &SqlitePool,
+    local_roots: &[String],
+    track_id: &str,
+) -> Option<SourceChoice> {
+    let by_track = dedupe::sources_for_tracks(pool, &[track_id.to_string()], local_roots).await;
+    if let Some(chosen) =
+        dedupe::preferred_source(by_track.get(track_id).map(|v| v.as_slice()).unwrap_or_default())
+    {
+        return Some(build_choice(chosen.clone(), None));
+    }
+    // Segment track: the shared album file + its offsets. An unavailable
+    // album file means the segment is unplayable (the indexer retires it
+    // on the next scan; until then, serving 404s like any sourceless track).
+    let (mut info, start_ms, end_ms) =
+        dedupe::segment_source(pool, track_id, local_roots).await?;
+    if info.unavailable {
+        return None;
+    }
+    info.duration_ms = end_ms - start_ms;
+    Some(build_choice(info, Some((start_ms, end_ms))))
 }
 
 /// `source_version`: SHA-256 over the chosen file source's
@@ -672,7 +717,8 @@ impl StreamCache {
         let final_path = self.dir.join(format!("{key}.{}", self.ext));
         let encoder = self.encoder.clone();
         let result =
-            transcode_ffmpeg(&source.abs_path, quality, &encoder, &tmp, self.timeout_secs).await;
+            transcode_ffmpeg(&source.abs_path, quality, &encoder, &tmp, self.timeout_secs, source.segment)
+                .await;
 
         match result {
             Ok(()) => {
@@ -1228,15 +1274,22 @@ impl StreamCache {
     }
 }
 
-/// ffmpeg whole-file transcode with a hard timeout: on expiry the child
-/// is killed (tokio `kill_on_drop` default) so a hung encoder can never
-/// leak a concurrency permit (task 5.4).
+/// ffmpeg whole-file (or segment-window) transcode with a hard timeout:
+/// on expiry the child is killed (tokio `kill_on_drop` default) so a hung
+/// encoder can never leak a concurrency permit (task 5.4).
+/// `segment` (start_ms, end_ms) input-seeks a cue segment of a shared
+/// album file (change: cue-segment-tracks): `-ss` before `-i` rides the
+/// FLAC seek table to the window start (ffmpeg discards decoded samples
+/// until the exact target), and `-t` bounds the output to the segment
+/// length — input `-ss` resets timestamps, so an output `-to` would
+/// measure from the seek point, not the file.
 async fn transcode_ffmpeg(
     src: &Path,
     quality: u32,
     encoder: &str,
     tmp: &Path,
     timeout_secs: u64,
+    segment: Option<(i64, i64)>,
 ) -> Result<(), String> {
     let src = src
         .to_str()
@@ -1249,22 +1302,16 @@ async fn transcode_ffmpeg(
     // operator-configured rungs above the encoder maximum.
     let bitrate_k = quality.min(encoder_max_kbps(encoder).unwrap_or(u32::MAX));
     let mut cmd = tokio::process::Command::new("ffmpeg");
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-i",
-        src,
-        "-vn",
-        "-map",
-        "0:a:0",
-        "-c:a",
-        encoder,
-        "-b:a",
-    ])
-    .arg(format!("{bitrate_k}k"))
-    .arg(tmp);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if let Some((start_ms, _)) = segment {
+        cmd.arg("-ss").arg(format!("{:.3}", start_ms as f64 / 1000.0));
+    }
+    cmd.args(["-i", src, "-vn", "-map", "0:a:0", "-c:a", encoder, "-b:a"]);
+    cmd.arg(format!("{bitrate_k}k"));
+    if let Some((start_ms, end_ms)) = segment {
+        cmd.arg("-t").arg(format!("{:.3}", (end_ms - start_ms) as f64 / 1000.0));
+    }
+    cmd.arg(tmp);
     let out = match tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs),
         cmd.output(),
@@ -1447,15 +1494,14 @@ async fn serve(
         )));
     }
 
-    // Preferred playable source (Decision 3 order).
-    let by_track =
-        dedupe::sources_for_tracks(&state.pool, &[track_id.to_string()], &state.local_roots).await;
-    let chosen = dedupe::preferred_source(by_track.get(track_id).map(|v| v.as_slice()).unwrap_or_default())
+    // Preferred playable source (Decision 3 order), segment-aware:
+    // segment tracks resolve to their shared album file + offsets
+    // (change: cue-segment-tracks).
+    let source = resolve_playback_choice(&state.pool, &state.local_roots, track_id)
+        .await
         .ok_or_else(|| {
             StreamError::NotFound(format!("track {track_id} has no playable source"))
-        })?
-        .clone();
-    let abs_path = Path::new(&chosen.root_path).join(&chosen.rel_path);
+        })?;
 
     // Quality: known rung → that rung; unknown/absent → default.
     let quality = state
@@ -1465,13 +1511,8 @@ async fn serve(
     // The cache key is computable from **catalog data alone** (Decision 1):
     // `source_version` is a SHA-256 over DB fields, so key resolution never
     // touches the mount.
-    let version = source_version(&chosen);
+    let version = source.source_version.clone();
     let key = StreamCache::key(track_id, quality, &version);
-    let source = SourceChoice {
-        info: chosen,
-        abs_path,
-        source_version: version,
-    };
 
     // Cache-first: a Ready artifact serves immediately — no source access,
     // Range semantics unchanged. During an outage this is the normal path
@@ -2143,6 +2184,56 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[tokio::test]
+    async fn segment_window_transcodes_only_the_segment() {
+        // Offset plumbing (change: cue-segment-tracks, task 4.1): a
+        // segment window input-seeks the shared album file and bounds
+        // the output to the segment length; whole-file transcodes are
+        // unchanged.
+        let dir = std::env::temp_dir().join(format!("locast-segwin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("Album.flac");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:duration=10")
+            .arg(&src)
+            .status()
+            .expect("ffmpeg available");
+        assert!(status.success(), "ffmpeg fixture generation failed");
+
+        // Middle window: ~3s out of a 10s file.
+        let seg_out = dir.join("seg.ogg");
+        transcode_ffmpeg(&src, 128, "libopus", &seg_out, 600, Some((3000, 6000)))
+            .await
+            .expect("segment transcode");
+        assert_eq!(ffprobe_field(&seg_out, "stream=codec_name"), "opus");
+        let duration: f64 = ffprobe_field(&seg_out, "format=duration")
+            .parse()
+            .unwrap();
+        assert!((2.7..3.3).contains(&duration), "segment window {duration}s");
+
+        // Opening window (start = 0): the -ss 0 path is a no-op seek.
+        let head_out = dir.join("head.ogg");
+        transcode_ffmpeg(&src, 128, "libopus", &head_out, 600, Some((0, 4000)))
+            .await
+            .expect("head transcode");
+        let duration: f64 = ffprobe_field(&head_out, "format=duration")
+            .parse()
+            .unwrap();
+        assert!((3.7..4.3).contains(&duration), "head window {duration}s");
+
+        // No segment: the whole file, exactly as before.
+        let whole_out = dir.join("whole.ogg");
+        transcode_ffmpeg(&src, 128, "libopus", &whole_out, 600, None)
+            .await
+            .expect("whole-file transcode");
+        let duration: f64 = ffprobe_field(&whole_out, "format=duration")
+            .parse()
+            .unwrap();
+        assert!((9.7..10.3).contains(&duration), "whole file {duration}s");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn source_version_is_stable_and_change_sensitive() {
         let mut info = SourceInfo {
@@ -2357,6 +2448,70 @@ mod tests {
         let (_, _, again) = get_stream(&c, "/api/stream/t1?quality=64").await;
         assert_eq!(again, body, "warm cache serves identical bytes");
         assert_eq!(c.cache.jobs_started(), 2, "warm hit starts no job");
+        std::fs::remove_dir_all(&c.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn stream_serves_segment_track_via_offsets() {
+        // End-to-end segment serving (change: cue-segment-tracks, task
+        // 4.1): reshape the fixture into the segmented shape — the album
+        // file's source detaches (NULL track_id), a segment track +
+        // offsets row appear — and stream the segment.
+        let c = ctx(10_000, 10).await;
+        sqlx::query("UPDATE file_sources SET track_id = NULL WHERE id = 's1'")
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO logical_tracks (id, artist, album, title, created_at, updated_at) \
+             VALUES ('t2', 'A', 'B', 'Segment', 0, 0)",
+        )
+        .execute(&c.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO track_segments (track_id, file_source_id, start_ms, end_ms) \
+             VALUES ('t2', 's1', 3000, 6000)",
+        )
+        .execute(&c.pool)
+        .await
+        .unwrap();
+
+        // The segment serves as an ordinary track: a ~3s Opus artifact
+        // (input-seeked window of the 10s album file), keyed by the
+        // segment track id.
+        let (status, _, body) = get_stream(&c, "/api/stream/t2?quality=128").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.is_empty());
+        let probe_file = c.dir.join("served-seg.ogg");
+        std::fs::write(&probe_file, &body).unwrap();
+        assert_eq!(ffprobe_field(&probe_file, "stream=codec_name"), "opus");
+        let duration: f64 = ffprobe_field(&probe_file, "format=duration")
+            .parse()
+            .unwrap();
+        assert!((2.7..3.3).contains(&duration), "segment duration {duration}");
+
+        let artifacts: Vec<String> = std::fs::read_dir(&c.cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(artifacts.len(), 1, "one segment artifact: {artifacts:?}");
+        assert!(
+            artifacts[0].starts_with("t2-128-"),
+            "keyed by the segment track id: {artifacts:?}"
+        );
+
+        // Warm refetch: identical bytes, no new job.
+        let jobs = c.cache.jobs_started();
+        let (_, _, again) = get_stream(&c, "/api/stream/t2?quality=128").await;
+        assert_eq!(again, body, "warm cache serves identical bytes");
+        assert_eq!(c.cache.jobs_started(), jobs, "warm hit starts no job");
+
+        // The detached album file's old track is now sourceless: 404,
+        // the same retirement semantics a superseded giant track gets.
+        let (status, _, _) = get_stream(&c, "/api/stream/t1?quality=128").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         std::fs::remove_dir_all(&c.dir).ok();
     }
 
@@ -2636,6 +2791,7 @@ mod tests {
             info: chosen,
             abs_path,
             source_version: version,
+            segment: None,
         };
 
         // The hook starts the job without any client request.
@@ -2680,6 +2836,7 @@ mod tests {
             },
             abs_path: PathBuf::from("/r/a.flac"),
             source_version: version.to_string(),
+            segment: None,
         }
     }
 

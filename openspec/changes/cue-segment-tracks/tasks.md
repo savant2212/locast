@@ -2,7 +2,7 @@
 
 ## 1. Cue parsing (pure, unit-tested)
 
-- [ ] 1.1 Cue-sheet parser in Rust: parse `.cue` text (FILE / TRACK / INDEX / TITLE / PERFORMER, album-level headers), UTF-8-first with latin-1 fallback, non-split detection (exactly one distinct FILE + ≥ 2 TRACK entries + referenced file present) vs already-split detection (per-track FILE entries → ignore), INDEX 01 MM:SS:FF → ms conversion (FF = 1/75 s), segment boundaries (track start = INDEX 01, end = next start, final end = probed file duration; INDEX 00 ignored). Unit tests with fixtures: single-file multi-track cue, per-track-FILE cue, malformed cue, non-UTF-8 cue, multi-CD pair. Gate: `cargo test` green, parser unit cases pass.
+- [x] 1.1 Cue-sheet parser in Rust: parse `.cue` text (FILE / TRACK / INDEX / TITLE / PERFORMER, album-level headers), UTF-8-first with latin-1 fallback, non-split detection (exactly one distinct FILE + ≥ 2 TRACK entries + referenced file present) vs already-split detection (per-track FILE entries → ignore), INDEX 01 MM:SS:FF → ms conversion (FF = 1/75 s), segment boundaries (track start = INDEX 01, end = next start, final end = probed file duration; INDEX 00 ignored). Unit tests with fixtures: single-file multi-track cue, per-track-FILE cue, malformed cue, non-UTF-8 cue, multi-CD pair. Gate: `cargo test` green, parser unit cases pass.
 
 ## 2. Data model
 
@@ -16,7 +16,7 @@
 
 ## 4. Streaming
 
-- [ ] 4.1 `stream.rs`: segment-aware source resolution (segment track → offsets → file source; preferred-source logic unchanged for ordinary tracks); input-side `-ss`/`-to` transcode into the existing per-track cache (key unchanged); served duration = segment duration. Gate: unit tests for resolution + offset plumbing; ordinary tracks unaffected.
+- [x] 4.1 `stream.rs`: segment-aware source resolution (segment track → offsets → file source; preferred-source logic unchanged for ordinary tracks); input-side `-ss`/`-to` transcode into the existing per-track cache (key unchanged); served duration = segment duration. Gate: unit tests for resolution + offset plumbing; ordinary tracks unaffected.
 - [ ] 4.2 Accuracy drill: A/B segment boundaries against expected cue times on a real album (Nightwish CD1) — first/last/middle segments, gap handling; range/seek works within a segment artifact. Gate: measured boundaries within cue-frame tolerance; skip/advance on a segment plays the right song.
 
 ## 5. Cache & warm integration

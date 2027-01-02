@@ -184,7 +184,20 @@ pub async fn reclaim_fingerprint_orphans(pool: &SqlitePool) -> anyhow::Result<u6
     }
     // Current fingerprints per track. `local_roots` only affects
     // ordering preference, never the fingerprint hash — empty is fine.
-    let by_track = crate::dedupe::sources_for_tracks(pool, &track_ids, &[]).await;
+    let mut by_track = crate::dedupe::sources_for_tracks(pool, &track_ids, &[]).await;
+    // Segment tracks have no file source of their own (change:
+    // cue-segment-tracks); their artifact's fingerprint lives on the
+    // shared album file. Availability stays unfiltered here, same as
+    // ordinary tracks: a temporarily-gone file does not lose its
+    // artifact. A retired segment (no track_segments row) resolves to
+    // nothing and is reclaimed as stale — supersession cleanup.
+    for id in &track_ids {
+        if by_track.get(id).map(|v| v.is_empty()).unwrap_or(true) {
+            if let Some((info, _, _)) = crate::dedupe::segment_source(pool, id, &[]).await {
+                by_track.entry(id.clone()).or_default().push(info);
+            }
+        }
+    }
     let mut stale: Vec<(String, String)> = Vec::new(); // (cache_key, path)
     for (key, track, version, path) in rows {
         let matches = by_track
@@ -361,5 +374,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n.0, 0, "table re-created empty on the upgraded database");
+    }
+
+    #[tokio::test]
+    async fn reclaim_keeps_live_segments_and_sweeps_retired_ones() {
+        // Segment tracks (change: cue-segment-tracks): their artifact's
+        // fingerprint lives on the shared album file, so reclamation
+        // must not sweep a live segment's artifact. A retired segment
+        // (its track_segments row gone after supersession) resolves to
+        // nothing and is reclaimed as stale.
+        let pool = test_pool().await;
+        // The album file source, detached (segmented shape).
+        sqlx::query(
+            "INSERT INTO file_sources (id, track_id, root_path, rel_path, format, encoding, \
+             bitrate, size_bytes, mtime, fingerprint, duration_ms, added_at) \
+             VALUES ('s1', NULL, '/r', 'Album.flac', 'flac', 'flac', 0, 1000, 42, 'fp', 10000, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO logical_tracks (id, created_at, updated_at) VALUES ('tseg', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO logical_tracks (id, created_at, updated_at) VALUES ('tretired', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO track_segments (track_id, file_source_id, start_ms, end_ms) \
+             VALUES ('tseg', 's1', 0, 3000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Registry rows as record_warm would have written them: the
+        // album file's fingerprint, attributed to each segment track.
+        let info = crate::dedupe::source_by_id(&pool, "s1", &[]).await.unwrap();
+        let version = crate::stream::source_version(&info);
+        let mut live = row("tseg-192-x", "tseg", 192, 3000);
+        live.source_version = version.clone();
+        insert_artifact(&pool, &live).await.unwrap();
+        let mut retired = row("tretired-192-x", "tretired", 192, 3000);
+        retired.source_version = version;
+        insert_artifact(&pool, &retired).await.unwrap();
+
+        let reclaimed = reclaim_fingerprint_orphans(&pool).await.unwrap();
+        assert_eq!(reclaimed, 1, "only the retired segment's artifact is stale");
+        let remaining: Vec<(String,)> =
+            sqlx::query_as("SELECT track_id FROM cache_artifacts")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, vec![("tseg".to_string(),)], "live segment kept");
     }
 }

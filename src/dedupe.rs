@@ -443,6 +443,72 @@ pub async fn sources_for_tracks(
     out
 }
 
+/// One file source by id (change: cue-segment-tracks): the streaming
+/// resolution paths need the shared album file behind a segment track.
+/// A segmented album file's `track_id` is NULL — it decodes as empty
+/// here; segment callers override it with the logical owner.
+/// Availability is NOT filtered (callers decide: serving requires an
+/// available source, fingerprint reclamation must stay conservative).
+pub async fn source_by_id(
+    pool: &SqlitePool,
+    source_id: &str,
+    local_roots: &[String],
+) -> Option<SourceInfo> {
+    let row: Option<SourceInfoRow> = sqlx::query_as::<_, SourceInfoRow>(
+        "SELECT s.id AS source_id, COALESCE(s.track_id, '') AS track_id, s.rel_path, \
+         s.root_path, s.format, s.bitrate, s.size_bytes, s.mtime, s.duration_ms, \
+         s.added_at, s.unavailable_at \
+         FROM file_sources s WHERE s.id = ?",
+    )
+    .bind(source_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(None);
+    row.map(|r| r.into_source(local_roots))
+}
+
+/// A segment track's slice of its shared album file (change:
+/// cue-segment-tracks): `(source, start_ms, end_ms)`. Ordinary tracks
+/// (no `track_segments` row) resolve to `None`. The source's `track_id`
+/// is overridden to the segment track — the logical owner — so registry
+/// bookkeeping attributes artifacts to the segment.
+pub async fn segment_source(
+    pool: &SqlitePool,
+    track_id: &str,
+    local_roots: &[String],
+) -> Option<(SourceInfo, i64, i64)> {
+    let seg: (String, i64, i64) = sqlx::query_as(
+        "SELECT file_source_id, start_ms, end_ms FROM track_segments WHERE track_id = ?",
+    )
+    .bind(track_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(None)?;
+    let (file_source_id, start_ms, end_ms) = seg;
+    let mut info = source_by_id(pool, &file_source_id, local_roots).await?;
+    info.track_id = track_id.to_string();
+    Some((info, start_ms, end_ms))
+}
+
+/// Preferred playable source for one track, segment-aware (change:
+/// cue-segment-tracks): ordinary tracks via the preferred-source order;
+/// segment tracks via their shared album file (available only — a gone
+/// album file means the segment is unplayable). `None` = unplayable.
+pub async fn resolve_playable_source(
+    pool: &SqlitePool,
+    local_roots: &[String],
+    track_id: &str,
+) -> Option<SourceInfo> {
+    let by_track = sources_for_tracks(pool, &[track_id.to_string()], local_roots).await;
+    if let Some(chosen) =
+        preferred_source(by_track.get(track_id).map(|v| v.as_slice()).unwrap_or_default())
+    {
+        return Some(chosen.clone());
+    }
+    let (info, _, _) = segment_source(pool, track_id, local_roots).await?;
+    (!info.unavailable).then_some(info)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

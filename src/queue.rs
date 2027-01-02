@@ -106,7 +106,6 @@ async fn playable_now_set(
     if track_ids.is_empty() {
         return Ok(out);
     }
-    let by_track = crate::dedupe::sources_for_tracks(pool, track_ids, p.local_roots).await;
     // Registry artifacts at the default rung: (track, fingerprint).
     let cached: HashSet<(String, String)> = sqlx::query_as::<_, (String, String)>(
         "SELECT track_id, source_version FROM cache_artifacts WHERE quality = ?",
@@ -117,9 +116,12 @@ async fn playable_now_set(
     .into_iter()
     .collect();
     for id in track_ids {
-        let Some(preferred) = crate::dedupe::preferred_source(
-            by_track.get(id).map(|v| v.as_slice()).unwrap_or_default(),
-        ) else {
+        // Segment-aware (change: cue-segment-tracks): segment tracks
+        // resolve to their shared album file, so planning sees them as
+        // playable like ordinary tracks.
+        let Some(preferred) =
+            crate::dedupe::resolve_playable_source(pool, p.local_roots, id).await
+        else {
             continue; // no available source per catalog state
         };
         let root_degraded =
@@ -130,7 +132,7 @@ async fn playable_now_set(
             continue;
         }
         // Degraded root: playable only from a matching cached artifact.
-        let version = crate::stream::source_version(preferred);
+        let version = crate::stream::source_version(&preferred);
         if cached.contains(&(id.clone(), version)) {
             out.insert(id.clone());
         }
