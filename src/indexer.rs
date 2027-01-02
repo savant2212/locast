@@ -2106,6 +2106,171 @@ FILE \"02. Song B.flac\" WAVE
         std::fs::remove_dir_all(&f.dir).ok();
     }
 
+    #[tokio::test]
+    async fn cue_changed_source_rederives_and_tombstones_old_segments() {
+        let f = non_split_fixture("cuechg").await;
+        f.scan().await;
+        let old_ids: Vec<(String,)> =
+            sqlx::query_as("SELECT track_id FROM track_segments ORDER BY start_ms")
+                .fetch_all(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(old_ids.len(), 3);
+
+        // The album file changes (a re-rip with a different duration).
+        make_audio_full(&f.root.join("Album.flac"), "Album", "Test Artist", "Test Album", 15);
+        f.scan().await;
+
+        // Re-derivation probed the new duration and minted fresh segments.
+        let dur: (i64,) = sqlx::query_as(
+            "SELECT duration_ms FROM file_sources WHERE rel_path = 'Album.flac'",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(dur.0 > 12000, "the changed file's new duration was probed");
+        let new_ids: Vec<(String,)> =
+            sqlx::query_as("SELECT track_id FROM track_segments ORDER BY start_ms")
+                .fetch_all(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(new_ids.len(), 3);
+        assert_ne!(old_ids, new_ids, "re-derivation mints fresh segment ids");
+
+        // The old segment set is tombstoned: source association gone,
+        // history rows intact (retirement never rewrites history).
+        for (id,) in &old_ids {
+            let rows: (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM track_segments WHERE track_id = ?",
+            )
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            assert_eq!(rows.0, 0, "old segment lost its source association");
+            let alive: (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM logical_tracks WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(alive.0, 1, "old segment history row intact");
+        }
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cue_dedupe_never_groups_segment_tracks() {
+        let f = CueFixture::new("cuededup").await;
+        // A non-split album whose first segment is titled "Song One".
+        make_audio_full(&f.root.join("Album.flac"), "Album", "Test Artist", "Test Album", 10);
+        fs::write(f.root.join("Album.cue"), CUE_3TRACK).unwrap();
+        // A split file with metadata identical to that segment.
+        make_audio_full(&f.root.join("Song One.flac"), "Song One", "Test Artist", "Test Album", 10);
+        f.scan().await;
+
+        // Dedupe buckets sources; a segment track has none pointing at it,
+        // so it never enters a group — the metadata twin stays separate
+        // (design Decision 4). 3 segments + 1 split track, no merges.
+        let track_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM logical_tracks")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(track_count.0, 4, "segment tracks are never auto-grouped");
+        let segs = segment_rows(&f.pool).await;
+        assert_eq!(segs.len(), 3, "all three segments survive");
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cue_removed_source_retires_segments() {
+        let f = non_split_fixture("cueremove").await;
+        f.scan().await;
+        let seg_ids: Vec<(String,)> =
+            sqlx::query_as("SELECT track_id FROM track_segments")
+                .fetch_all(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(seg_ids.len(), 3);
+
+        // The album file and its cue leave the library.
+        fs::remove_file(f.root.join("Album.flac")).unwrap();
+        fs::remove_file(f.root.join("Album.cue")).unwrap();
+        f.scan().await;
+
+        // The source is marked unavailable (the existing retirement path);
+        // the segment history rows survive. Serving retirement is the
+        // catalog/queue surface (task 3.3).
+        let unavailable: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM file_sources WHERE rel_path = 'Album.flac' AND unavailable_at IS NOT NULL",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(unavailable.0, 1, "the vanished album source is unavailable");
+        for (id,) in &seg_ids {
+            let alive: (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM logical_tracks WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(alive.0, 1, "segment history row intact");
+        }
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cue_splitified_album_rederives_to_single_tracks() {
+        // "Split-ified": the single album file is replaced by per-track
+        // files. The old segments retire (source unavailable) and the new
+        // files index as ordinary singles — re-derived the same way.
+        let f = non_split_fixture("cuesplitify").await;
+        f.scan().await;
+        let seg_ids: Vec<(String,)> =
+            sqlx::query_as("SELECT track_id FROM track_segments")
+                .fetch_all(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(seg_ids.len(), 3);
+
+        fs::remove_file(f.root.join("Album.flac")).unwrap();
+        fs::remove_file(f.root.join("Album.cue")).unwrap();
+        make_audio_full(&f.root.join("01. A.flac"), "A", "Test Artist", "Test Album", 3);
+        make_audio_full(&f.root.join("02. B.flac"), "B", "Test Artist", "Test Album", 3);
+        f.scan().await;
+
+        let unavailable: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM file_sources WHERE rel_path = 'Album.flac' AND unavailable_at IS NOT NULL",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(unavailable.0, 1, "the replaced album source is unavailable");
+        let singles: Vec<(String,)> = sqlx::query_as(
+            "SELECT t.title FROM logical_tracks t JOIN file_sources s ON s.track_id = t.id \
+             WHERE s.unavailable_at IS NULL ORDER BY t.title",
+        )
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            singles,
+            vec![("A".to_string(),), ("B".to_string(),)],
+            "per-track files index as singles"
+        );
+        for (id,) in &seg_ids {
+            let alive: (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM logical_tracks WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(alive.0, 1, "retired segment history intact");
+        }
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
     /// Untagged 2s sine-wave flac (no metadata at all).
     fn write_untagged(path: &Path) {
         let status = Command::new("ffmpeg")
