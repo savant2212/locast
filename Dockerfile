@@ -35,14 +35,23 @@ COPY . .
 RUN npm run build
 
 # Real build: deps are already compiled; only the locast crate rebuilds.
-# cargo clean -p is mandatory, not cosmetic: context source mtimes can
-# predate the dummy-build artifacts, so cargo would consider the crate
-# fresh and ship the dummy binary (caught on the first published image:
-# a 434 KB stripped `fn main() {}` stub). Dropping the crate's artifacts
-# + fingerprint forces the real compile; dependency layers stay cached.
-RUN cargo clean -p locast && cargo build --release
+# The dummy build above leaves a stub `target/release/locast` + fingerprint.
+# Cargo decides freshness by mtime: whenever the dependency layer re-ran
+# (Cargo.toml/lock changed), the dummy artifacts are NEWER than the
+# checked-out sources and cargo ships the stub (caught in run 53340693334:
+# a 435 KB `fn main() {}` published as :latest). `cargo clean -p locast`
+# turned out to be a no-op in this toolchain ("Removed 0 files", binary
+# kept), so the stub's fingerprint and binary are removed explicitly —
+# dependency artifacts stay cached, the real crate must recompile.
+RUN rm -f target/release/locast \
+    && rm -rf target/release/.fingerprint/locast-* \
+    && cargo build --release
 # Size trim (design decision 8): the default release profile does not strip.
 RUN strip target/release/locast
+# Tripwire: the stripped binary is ~18 MB; anything under 1 MB means the
+# dummy stub shipped — fail the build loudly instead of publishing it
+# (run 53340693334 published a 435 KB stub as :latest).
+RUN test "$(stat -c%s target/release/locast)" -gt 1000000
 
 # ---------- Stage 2: runtime ----------
 FROM alpine:3.25
