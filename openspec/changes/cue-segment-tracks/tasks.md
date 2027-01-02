@@ -21,7 +21,7 @@
 
 ## 5. Cache & warm integration
 
-- [ ] 5.1 Warm-set fill treats segments as active tracks (song-sized artifacts at the default rung under the existing rate cap); orphan reclamation sweeps the tombstoned giants' artifacts after supersession; degraded-mode freeze applies per segment. Gate: registry/backlog tests; production observation task in 6.1.
+- [x] 5.1 Warm-set fill treats segments as active tracks (song-sized artifacts at the default rung under the existing rate cap); orphan reclamation sweeps the tombstoned giants' artifacts after supersession; degraded-mode freeze applies per segment. Gate: registry/backlog tests; production observation task in 6.1.
 
 ## 6. Production drill
 

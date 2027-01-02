@@ -527,6 +527,213 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backlog_and_fill_treat_segments_as_active_tracks() {
+        // Segment tracks are ordinary tracks to warm fill (change:
+        // cue-segment-tracks, task 5.1): the backlog enqueues them, fill
+        // warms song-sized artifacts keyed by segment track ids, and the
+        // detached album file (the superseded giant) gets nothing.
+        let (f, fill) = fixture(1, 0).await; // rate 0: no pacing
+        crate::testkit::seed_playable_track(
+            &f.pool,
+            &f.root,
+            "talbum",
+            "s1",
+            "Album.flac",
+            "Album",
+            "Artist A",
+            10,
+        )
+        .await;
+        // Segmented shape: the album source detaches; two segment tracks
+        // point at fixed windows of it.
+        sqlx::query("UPDATE file_sources SET track_id = NULL WHERE id = 's1'")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        for (id, title, start, end) in [
+            ("tseg1", "Song One", 0i64, 4000i64),
+            ("tseg2", "Song Two", 4000, 8000),
+        ] {
+            sqlx::query(
+                "INSERT INTO logical_tracks (id, artist, album, title, created_at, updated_at) \
+                 VALUES (?, 'Artist A', 'Album', ?, 0, 0)",
+            )
+            .bind(id)
+            .bind(title)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO track_segments (track_id, file_source_id, start_ms, end_ms) \
+                 VALUES (?, 's1', ?, ?)",
+            )
+            .bind(id)
+            .bind(start)
+            .bind(end)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        }
+
+        // Backlog: both segments enqueue; the sourceless giant does not.
+        let n = fill.enqueue_backlog().await;
+        assert_eq!(n, 2, "both segments enqueue");
+        let mut queued = fill.queued();
+        queued.sort();
+        assert_eq!(queued, vec!["tseg1".to_string(), "tseg2".to_string()]);
+
+        // Fill: song-sized artifacts keyed by segment track ids.
+        fill.spawn();
+        wait_until(|| fill.stats().completed == 2, "segments warmed").await;
+        let (reg_n, bytes) = crate::warmcache::stats(&f.pool).await.unwrap();
+        assert_eq!(reg_n, 2, "two registry rows");
+        assert!(bytes > 0);
+        let ids: Vec<(String,)> =
+            sqlx::query_as("SELECT track_id FROM cache_artifacts ORDER BY track_id")
+                .fetch_all(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            ids,
+            vec![("tseg1".to_string(),), ("tseg2".to_string(),)],
+            "registry attributes artifacts to the segments, not the giant"
+        );
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn degraded_root_freezes_segment_fill() {
+        // Degraded-mode freeze applies per segment (task 5.1): a segment's
+        // source root IS the album file's root, so a degraded root freezes
+        // the segment (re-queue, nothing consumed) — and recovery resumes
+        // it in place: the rescan is a no-op for an unchanged segmented
+        // file (cue present), so segment ids stay stable across the outage.
+        let dir =
+            std::env::temp_dir().join(format!("locast-warmset-segfreeze-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        let pool = crate::db::connect(dir.join("s.db").to_str().unwrap())
+            .await
+            .unwrap();
+
+        // Segmented fixture: a 10s album file (detached), two segments,
+        // and the cue that keeps the recovery rescan a no-op.
+        let album = root.join("Album.flac");
+        crate::testkit::make_sine_fixture(&album, 10);
+        let meta = std::fs::metadata(&album).unwrap();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        sqlx::query(
+            "INSERT INTO file_sources (id, track_id, root_path, rel_path, format, encoding, \
+             bitrate, size_bytes, mtime, fingerprint, duration_ms, added_at) \
+             VALUES ('s1', NULL, ?, 'Album.flac', 'flac', 'flac', 1411, ?, ?, 'fp', 10000, 1)",
+        )
+        .bind(root.to_string_lossy().to_string())
+        .bind(meta.len() as i64)
+        .bind(mtime)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (id, start, end) in [("tseg1", 0i64, 4000i64), ("tseg2", 4000, 8000)] {
+            sqlx::query(
+                "INSERT INTO logical_tracks (id, artist, album, title, created_at, updated_at) \
+                 VALUES (?, 'Artist A', 'Album', ?, 0, 0)",
+            )
+            .bind(id)
+            .bind(format!("Seg {id}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO track_segments (track_id, file_source_id, start_ms, end_ms) \
+                 VALUES (?, 's1', ?, ?)",
+            )
+            .bind(id)
+            .bind(start)
+            .bind(end)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        std::fs::write(
+            root.join("Album.cue"),
+            "PERFORMER \"Artist A\"\nTITLE \"Album\"\nFILE \"Album.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"Seg tseg1\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Seg tseg2\"\n    INDEX 01 00:04:00\n",
+        )
+        .unwrap();
+
+        let cache = Arc::new(
+            crate::stream::StreamCache::new(
+                &dir.join("cache"),
+                64 * 1024 * 1024,
+                2,
+                "opus",
+                "ogg",
+                600,
+            )
+            .unwrap()
+            .with_fill_lane(1)
+            .with_registry(pool.clone()),
+        );
+        let fill = Arc::new(FillService::new(
+            pool.clone(),
+            Arc::clone(&cache),
+            FillConfig {
+                warm_enabled: true,
+                backlog_enabled: false,
+                fill_concurrency: 1,
+                fill_rate_limit: 0,
+                default_rung: 192,
+            },
+            vec![root.to_string_lossy().to_string()],
+        ));
+        fill.spawn();
+        let root_cfg = crate::config::RootConfig {
+            path: root.clone(),
+            kind: crate::config::RootKind::Local,
+            watcher: crate::config::WatcherMode::Off,
+            poll_interval_secs: 300,
+        };
+
+        // Outage: chmod-000 root ⇒ genuine walk error ⇒ Degraded.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let report = crate::indexer::scan_root(&pool, &root_cfg).await;
+        assert!(!report.errors.is_empty(), "the walk must fail");
+        assert_eq!(
+            crate::indexer::root_health(&root).state,
+            crate::indexer::RootHealth::Degraded
+        );
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Freeze: the segment re-queues instead of warming.
+        fill.enqueue_discovered(&["tseg1".to_string()]);
+        wait_until(|| fill.stats().frozen >= 1, "segment freeze").await;
+        let (reg_n, _) = crate::warmcache::stats(&pool).await.unwrap();
+        assert_eq!(reg_n, 0, "nothing warms while the root is degraded");
+
+        // Recovery: the rescan is a no-op (unchanged + already segmented),
+        // health returns to Ok, and the frozen segment resumes in place.
+        let report = crate::indexer::scan_root(&pool, &root_cfg).await;
+        assert!(report.errors.is_empty(), "recovery scan clean");
+        wait_until(|| fill.stats().completed == 1, "segment warms after recovery").await;
+        let ids: Vec<(String,)> =
+            sqlx::query_as("SELECT track_id FROM cache_artifacts")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            ids,
+            vec![("tseg1".to_string(),)],
+            "the frozen segment resumed in place"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn concurrency_cap_holds() {
         // fill_concurrency = 1: three tracks, strictly one job at a time.
         let (f, fill) = fixture(1, 0).await;

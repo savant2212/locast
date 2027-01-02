@@ -897,6 +897,9 @@ async fn segment_cue_file(
 
     let was_new = old_source_id.is_none();
     let source_id = old_source_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    // Tracks this re-derivation retires: their cache artifacts can never
+    // be served again (task 5.1 sweep below).
+    let mut retired_tracks: Vec<String> = Vec::new();
 
     if was_new {
         let fp_path = path.to_path_buf();
@@ -923,6 +926,14 @@ async fn segment_cue_file(
     } else {
         // Retire any stale segments (re-derivation) and detach the single
         // track association; refresh the row when the file changed.
+        let stale: Vec<(String,)> = sqlx::query_as(
+            "SELECT track_id FROM track_segments WHERE file_source_id = ?",
+        )
+        .bind(&source_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("db list stale segments {rel}: {e}"))?;
+        retired_tracks.extend(stale.into_iter().map(|(id,)| id));
         sqlx::query("DELETE FROM track_segments WHERE file_source_id = ?")
             .bind(&source_id)
             .execute(pool)
@@ -971,7 +982,32 @@ async fn segment_cue_file(
         album_performer,
     )
     .await?;
+
+    // Orphan sweep (task 5.1): the superseded single track (a whole-album
+    // giant replaced by its segments) and any stale segment set from
+    // re-derivation can never be served again — reclaim their cache
+    // artifacts now instead of waiting for LRU pressure.
+    retired_tracks.extend(old_track_id);
+    sweep_retired_artifacts(pool, retired_tracks).await;
     Ok(Some(Outcome::Segmented(ids, was_new)))
+}
+
+/// Best-effort artifact sweep for retired tracks (task 5.1): a failed
+/// sweep leaves dead weight for LRU pressure / startup reconciliation;
+/// it never fails the scan.
+async fn sweep_retired_artifacts(pool: &SqlitePool, track_ids: Vec<String>) {
+    if track_ids.is_empty() {
+        return;
+    }
+    match crate::warmcache::sweep_track_artifacts(pool, &track_ids).await {
+        Ok(n) if n > 0 => tracing::info!(
+            tracks = track_ids.len(),
+            reclaimed = n,
+            "retired track artifacts reclaimed"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "retired artifact sweep failed"),
+    }
 }
 
 async fn scan_file(
@@ -1115,6 +1151,13 @@ async fn scan_file(
         let track_id = match track_id {
             Some(t) => t,
             None => {
+                let stale: Vec<(String,)> = sqlx::query_as(
+                    "SELECT track_id FROM track_segments WHERE file_source_id = ?",
+                )
+                .bind(&id)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| format!("db list stale segments {rel}: {e}"))?;
                 sqlx::query("DELETE FROM track_segments WHERE file_source_id = ?")
                     .bind(&id)
                     .execute(pool)
@@ -1127,6 +1170,13 @@ async fn scan_file(
                     .execute(pool)
                     .await
                     .map_err(|e| format!("db reattach {rel}: {e}"))?;
+                // Orphan sweep (task 5.1): the retired segments can never
+                // be served again — reclaim their artifacts.
+                sweep_retired_artifacts(
+                    pool,
+                    stale.into_iter().map(|(t,)| t).collect(),
+                )
+                .await;
                 new_track
             }
         };
@@ -2365,6 +2415,64 @@ FILE \"02. Song B.flac\" WAVE
             // Freshly added (album file added_at) → nonzero newness.
             assert!(s.score > 0.0, "{} scored > 0", s.track_id);
         }
+        std::fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cue_supersession_sweeps_retired_artifacts() {
+        // Orphan reclamation (change: cue-segment-tracks, task 5.1):
+        // superseding a giant track reclaims its cache artifacts —
+        // registry row + file — the moment segments replace it.
+        let f = CueFixture::new("cuesweep").await;
+        make_audio_full(&f.root.join("Album.flac"), "Album", "Test Artist", "Test Album", 10);
+        f.scan().await;
+        let giant: (String,) = sqlx::query_as(
+            "SELECT track_id FROM file_sources WHERE rel_path = 'Album.flac'",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+
+        // A warmed artifact for the giant track (registry row + file).
+        let cache_dir = f.dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let version = "ab".repeat(32);
+        let key = format!("{}-192-{version}", giant.0);
+        let art_path = cache_dir.join(format!("{key}.ogg"));
+        std::fs::write(&art_path, b"x").unwrap();
+        crate::warmcache::insert_artifact(
+            &f.pool,
+            &crate::warmcache::ArtifactRow {
+                cache_key: key,
+                track_id: giant.0.clone(),
+                quality: 192,
+                source_version: version,
+                size_bytes: 1,
+                path: art_path.to_string_lossy().to_string(),
+                warmed_at: 0,
+                last_served_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // The cue appears → rescan segments the album, superseding the giant.
+        fs::write(f.root.join("Album.cue"), CUE_3TRACK).unwrap();
+        f.scan().await;
+
+        let rows: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM cache_artifacts WHERE track_id = ?")
+            .bind(&giant.0)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows.0, 0, "the giant's registry row is reclaimed");
+        assert!(!art_path.exists(), "the giant's artifact file is reclaimed");
+        // The segments themselves are untouched (nothing warmed for them).
+        let segs: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM track_segments")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(segs.0, 3);
         std::fs::remove_dir_all(&f.dir).ok();
     }
 

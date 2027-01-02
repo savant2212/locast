@@ -228,6 +228,38 @@ pub async fn reclaim_fingerprint_orphans(pool: &SqlitePool) -> anyhow::Result<u6
     Ok(n)
 }
 
+/// Sweep every artifact belonging to the given tracks (change:
+/// cue-segment-tracks, task 5.1): superseded/retired tracks can never be
+/// served again — cache keys are track-scoped and source resolution
+/// 404s — so their artifacts are dead weight that LRU pressure would
+/// eventually evict. Registry rows and artifact files go together; a
+/// missing file is tolerated (startup reconciliation repairs the rest).
+/// Returns the number of registry rows removed.
+pub async fn sweep_track_artifacts(pool: &SqlitePool, track_ids: &[String]) -> anyhow::Result<u64> {
+    let mut n = 0;
+    for id in track_ids {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT cache_key, path FROM cache_artifacts WHERE track_id = ?",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+        if rows.is_empty() {
+            continue;
+        }
+        let keys: Vec<String> = rows.iter().map(|(k, _)| k.clone()).collect();
+        n += delete_artifacts(pool, &keys).await?;
+        for (_, path) in &rows {
+            if let Err(e) = std::fs::remove_file(path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(error = %e, path, "artifact sweep: file delete failed");
+                }
+            }
+        }
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
